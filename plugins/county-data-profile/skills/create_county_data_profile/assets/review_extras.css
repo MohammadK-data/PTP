@@ -1,0 +1,65 @@
+/* Review extras: table notes, reviewed checks, same column in other tables */
+.xt-ck { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; border-radius: 99px;
+  background: var(--need); color: var(--on-st); margin-right: 6px; vertical-align: -2px; flex: none }
+.xt-ck svg { width: 10px; height: 10px }
+.xt-revline { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 5px; margin-top: 4px }
+.xt-revline.all { color: var(--need); font-weight: 600 }
+
+.xt-bar { margin: 10px 0 4px; display: grid; gap: 10px }
+.xt-row { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap }
+.xt-done { appearance: none; display: inline-flex; align-items: center; gap: 7px; font: 600 13px var(--f-ui); padding: 7px 13px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer }
+.xt-done svg { color: var(--muted) }
+.xt-done:hover:not(:disabled) { border-color: var(--need) }
+.xt-done[aria-pressed="true"] { background: var(--need); border-color: var(--need); color: var(--on-st) }
+.xt-done[aria-pressed="true"] svg { color: var(--on-st) }
+.xt-done:disabled { cursor: default; opacity: .7 }
+.xt-done:focus-visible, .xt-nbtn:focus-visible, .xt-ab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.xt-by { font-size: 12.5px; color: var(--muted) }
+.xt-nbtn { appearance: none; display: inline-flex; align-items: center; gap: 6px; font: 600 13px var(--f-ui); padding: 7px 13px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer }
+.xt-nbtn:hover, .xt-nbtn[aria-expanded="true"] { border-color: var(--accent) }
+.xt-last { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; min-width: 0 }
+.xt-thread.rv-thread { position: static; width: auto; max-width: 760px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px 14px }
+
+td.xt-also { grid-column: 1 / 3 }
+.xt-ab { appearance: none; background: var(--accent-soft); color: var(--accent); border: none; border-radius: 99px; font: 600 12px var(--f-ui);
+  padding: 4px 10px; cursor: pointer; display: inline-flex; gap: 5px; align-items: center }
+.xt-ab i { font-style: normal; transition: transform .15s }
+.xt-ab[aria-expanded="true"] i { transform: rotate(90deg) }
+.xt-ok { margin-left: 8px; font-size: 12px; color: var(--need); font-weight: 600; display: inline-flex; gap: 4px; align-items: center }
+.xt-pop { margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); padding: 10px 12px; display: grid; gap: 8px; font-size: 12.5px }
+.xt-ask { margin: 0; font-size: 13px }
+.xt-tools { display: flex; gap: 10px; align-items: center; color: var(--muted) }
+.xt-sel { appearance: none; background: none; border: none; padding: 0; color: var(--accent); font: 600 12px var(--f-ui); cursor: pointer; text-decoration: underline }
+.xt-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; max-height: 260px; overflow: auto }
+.xt-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: center; padding: 4px 4px; border-radius: 6px }
+.xt-list li:hover { background: var(--surface) }
+.xt-list label { display: flex; gap: 8px; align-items: center; min-width: 0; cursor: pointer }
+.xt-list input { accent-color: var(--accent); flex: none }
+.xt-tn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.xt-tn b { font-weight: 600 }
+.xt-tn code { margin-left: 6px; color: var(--muted); font-size: 11.5px }
+.xt-st { font: 600 10px/1 var(--f-ui); letter-spacing: .04em; text-transform: uppercase; padding: 3px 7px; border-radius: 99px; color: var(--muted); border: 1px solid var(--line); white-space: nowrap }
+.xt-st.need { background: var(--need); color: var(--on-st); border-color: var(--need) }
+.xt-st.maybe { background: var(--maybe); color: var(--on-st); border-color: var(--maybe) }
+.xt-st.drop { background: var(--drop); color: var(--on-st); border-color: var(--drop) }
+.xt-go { appearance: none; background: none; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font: 12px var(--f-ui); color: var(--fg); cursor: pointer }
+.xt-go:hover { border-color: var(--accent); color: var(--accent) }
+.xt-acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px }
+.xt-n { color: var(--muted); margin-right: 2px }
+.xt-apply { appearance: none; border: 1px solid var(--line); background: var(--surface); color: var(--fg); font: 600 12px var(--f-ui); padding: 5px 10px; border-radius: 6px; cursor: pointer }
+.xt-apply.need { border-color: var(--need); color: var(--need) } .xt-apply.maybe { border-color: var(--maybe); color: var(--maybe) } .xt-apply.drop { border-color: var(--drop); color: var(--drop) }
+.xt-apply.sug.need { background: var(--need); color: var(--on-st) } .xt-apply.sug.maybe { background: var(--maybe); color: var(--on-st) } .xt-apply.sug.drop { background: var(--drop); color: var(--on-st) }
+.xt-apply.clear { color: var(--muted) }
+.xt-apply:disabled { opacity: .45; cursor: default }
+
+.xt-bulk { display: flex; gap: 6px 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface) }
+.xt-alll { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; cursor: pointer; margin-right: 6px }
+.xt-alll span { font-weight: 400; color: var(--muted) }
+.xt-bulk input, .xt-rc { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer }
+.xt-bn { color: var(--muted) }
+.xt-bmsg { color: var(--warn) }
+.xt-bmsg .xt-ok { margin: 0 }
+.xt-rc { margin: 0 8px 0 0; vertical-align: -2px }
+.xt-selmode .ws-ctable > tbody > tr:has(.xt-rc:checked) { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent) }

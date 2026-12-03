@@ -28,6 +28,7 @@ then republish to the same artifact link.
   2. `$S/add_column_review.py travis-data-profile.html`
   3. `$S/build_source_map.py catalog.json manifest.json source_map.json --drive drive_files.json`
   4. `$S/add_source_nav.py review/travis-column-review.html source_map.json review/travis-column-review.html manifest.json`
+     (also adds the review extras: table notes, Reviewed checks, same column in other tables, select-all columns)
   5. republish `review/travis-column-review.html` to https://claude.ai/artifact/R5VF8TuPcywvHkqDJke9GX (omit capabilities)
 - Superseded by the skill's generic scripts (kept for reference): `make_source_map.py`, `add_json_datasets.py`,
   `../etl/travis_json_flatten.py` (→ `flatten_json.py --keys pID,pYear --root property`),

@@ -84,10 +84,20 @@ def build(page: pathlib.Path, srcmap: pathlib.Path, out: pathlib.Path, manifest:
     s = replace_once(s, "  reviewShow(key);\n", "  reviewShow(key);\n  navSync(key);\n")
     s = replace_once(s, "\n<script>\nconst DATA = ",
                      f'\n<script id="srcmap" type="application/json">{data}</script>\n<script>\n{js}</script>\n\n<script>\nconst DATA = ')
+    s = _extras().apply(s)   # table notes, Reviewed checks, same column in other tables, select all columns
     leaks = find_leaks(s, manifest)
     if leaks:
         raise SystemExit("local paths left in the page: " + "; ".join(leaks[:20]))
     out.write_text(s)
+
+
+def _extras():
+    """add_review_extras.py, loaded by path (scripts run with -I, so the script folder is not on sys.path)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("add_review_extras", pathlib.Path(__file__).resolve().parent / "add_review_extras.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def find_leaks(s, manifest=None):

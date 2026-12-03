@@ -1,6 +1,6 @@
 ---
 name: create_county_data_profile
-description: Build or update a data profile Artifact for a Texas county appraisal district (CAD) from whatever it publishes: export files (fixed-width, delimited, Excel, JSON special exports, multi-record state submissions, reports) and, optionally, the agent portal API. For every table: columns, types, fill rates, distributions, sample rows, quirk notes and column tooltips, with a year switch. Also builds the team column-review workspace: a sidebar mirroring the CAD website's public-information page with website and Drive links, tables under the files they come from, a breadcrumb, a data preview, and blank Need / Maybe / Drop decisions and notes per column. Use it to profile or document a county's CAD files or portal endpoints, add files, exports or years to a county page, map tables to their website files, or start the report for another county.
+description: Build or update a data profile Artifact for a Texas county appraisal district (CAD) from whatever it publishes: export files (fixed-width, delimited, Excel, JSON special exports, multi-record state submissions, reports) and, optionally, the agent portal API. For every table: columns, types, fill rates, distributions, sample rows, quirk notes and column tooltips, with a year switch. Also builds the team column-review workspace: a sidebar mirroring the CAD website's public-information page with website and Drive links, tables under the files they come from, a breadcrumb, a data preview, blank Need / Maybe / Drop decisions and notes per column (with select-all columns and one-click copy of a decision to the same column in other tables), and notes and a Reviewed check per table and file. Use it to profile or document a county's CAD files or portal endpoints, add files, exports or years to a county page, map tables to their website files, or start the report for another county.
 ---
 
 # County data profile
@@ -34,10 +34,12 @@ an absolute path, a script name, or the manifest's root or data folders.
 | Build the profile page | `build_page.py manifest.json profile.json api.json\|- out.html [--allow-missing]` | the page |
 | Make the column-review copy | `add_column_review.py <county>-data-profile.html` | `review/<county>-column-review.html` |
 | Map every table to the website file it comes from | `build_source_map.py catalog.json manifest.json source_map.json [--drive drive.json] [--api api.json]` | source_map.json |
-| Turn the review copy into the workspace | `add_source_nav.py <review.html> source_map.json <out.html> manifest.json` | workspace page |
+| Turn the review copy into the workspace (adds the review extras too) | `add_source_nav.py <review.html> source_map.json <out.html> manifest.json` | workspace page |
+| Add the review extras to a workspace built before 2026-12-02 | `add_review_extras.py <review.html>` | page, in place |
 
 Each script's docstring has its full options. Assets: `template.html` (profile page), `review.css`/`review.js`
-(decisions and notes), `source_nav.css`/`source_nav.js` (workspace). Change them only for layout changes the user
+(decisions and notes), `source_nav.css`/`source_nav.js` (workspace), `review_extras.css`/`review_extras.js`
+(table notes, Reviewed checks, same column in other tables, select-all columns). Change them only for layout changes the user
 asks for; data, wording and structure live in the per-county JSON files.
 
 Read `references/manifest.md` before writing a manifest, `references/sources.md` before writing catalog.json or
@@ -114,11 +116,21 @@ is the same; don't copy its groups, keys or file list - every county's are its o
       the website: section headings, group labels and a clickable card per file (type badge, counts, progress,
       Open →). A group shows its summary; a data file lists its tables; the Data preview / Columns / About tabs
       work; "About this page" opens above the search bar; no console errors, desktop and phone widths.
-    - **Every decision and every comment starts blank.** Never pick Need / Maybe / Drop and never write comments,
-      not in the page and not in its database.
+    - Review extras (added by `add_source_nav.py`): under a table's header, **Mark table reviewed** and **Table notes**;
+      a reviewed table has a green check in the sidebar, and a file gets one when all its tables are reviewed (its page
+      has **Mark file reviewed** for all its tables; home and group cards show "X of Y tables reviewed"). In Columns,
+      each card has a checkbox and the bar under the counts has **Select all** (only the columns the filters show) with
+      Set Need / Maybe / Drop / Clear; a column whose name is in other tables shows **Also in N other tables**, a
+      ticked list of them with their decisions, Open links and Set buttons, and it opens by itself after a decision
+      so the decision can be copied in one click (matched by column name, ignoring case; one entry per review file).
+      These features need the db, so check them on claude.ai, or locally with a stub `window.claude` whose
+      `use('db')` resolves after page load.
+    - **Every decision, comment and Reviewed mark starts blank.** Never pick Need / Maybe / Drop, never mark a table
+      reviewed and never write notes, not in the page and not in its database.
     - Publish as its own artifact with icon `checklist` and `capabilities: {"db": {}, "user": {"scopes": ["profile"]}}`
-      (load `artifact-capabilities` first). Decisions and notes live in `decisions` and `notes`, keyed by group id
-      and file position, so a decision applies to the same file in every year. A new page's collections list empty.
+      (load `artifact-capabilities` first). Decisions and column notes live in `decisions` and `notes`, table notes in
+      `tnotes` and Reviewed marks in `reviewed`, all keyed by group id and file position, so they apply to the same
+      file in every year. A new page's collections list empty.
 
 ## Updating an existing county
 Typical requests: a new year or export, a new kind of file, a website change, layout changes.
@@ -130,8 +142,11 @@ Typical requests: a new year or export, a new kind of file, a website change, la
 4. Notes and descriptions for the new keys, then rebuild the profile page, the review copy, the source map and the
    workspace, and republish both to their existing artifacts (omit `capabilities` so saved decisions and notes
    stay). Don't change existing keys, group ids or file order: bookmarks and saved decisions depend on them.
-5. Pages built before sample rows existed: `profile_files.py --sample-only` (background) fills only missing samples.
-6. Never change the values of existing data unless the user asks.
+5. Workspaces built before 2026-12-02 lack the review extras: a rebuild through `add_source_nav.py` adds them, or
+   run `add_review_extras.py review/<county>-column-review.html` on the published build, then republish (omit
+   `capabilities`; the new `tnotes` and `reviewed` collections need no new grant).
+6. Pages built before sample rows existed: `profile_files.py --sample-only` (background) fills only missing samples.
+7. Never change the values of existing data unless the user asks.
 
 ## Reporting back
 Give both links (profile and workspace) and what changed, then the findings that matter: a folder whose year
