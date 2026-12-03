@@ -8,6 +8,9 @@
 
 **/_commercial_package/
 
+# Scratch / working files (keep locally only)
+/temp/
+
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
