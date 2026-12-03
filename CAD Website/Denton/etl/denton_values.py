@@ -39,11 +39,17 @@ only 2026 record is CLERICAL counts as not protested.
 Speed: the protax JSON (~21 GB) is read by seeking to each record via
 output/protax_review/protax_index.csv (built once if missing). The final export's
 APPRAISAL_INFO.TXT is scanned once and its needed columns cached in output/slim/.
+Zipped data: if the unzipped JSON / export folder is missing, Data/<name>.json.zip and
+Data/2026-3.zip are read directly (one streaming pass over the JSON member keeping only the
+wanted pIDs; the APPRAISAL_INFO member is streamed when building the slim cache).
 """
 
 import csv
+import io
 import json
 import math
+import re
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -54,6 +60,7 @@ DATA = DENTON / "Data"
 SLIM_DIR = DENTON / "output" / "slim"
 
 PROTAX_JSON = DATA / "Denton-protaxExport-20260727.json"
+PROTAX_ZIP = DATA / "Denton-protaxExport-20260727.json.zip"   # used when the JSON isn't unzipped
 PROTAX_INDEX = DENTON / "output" / "protax_review" / "protax_index.csv"
 FINAL_EXPORT = DATA / "2026-3"
 APPEAL_YEAR = 2026
@@ -70,24 +77,40 @@ AGENT_IDS = ["ca_agent_id", "arb_agent_id"]
 # ---------- final values + current agent (fixed-width APPRAISAL_INFO.TXT) ----------
 
 def _info_file(export_dir):
-    files = sorted(Path(export_dir).glob("*_APPRAISAL_INFO.TXT"))
-    if len(files) != 1:
-        raise FileNotFoundError(f"Expected one *_APPRAISAL_INFO.TXT in {export_dir}, found {len(files)}")
-    return files[0]
+    """(stem, mtime, opener) of the export's APPRAISAL_INFO.TXT: from the folder if it exists,
+    otherwise from <export_dir>.zip (member <folder>/*_APPRAISAL_INFO.TXT, streamed)."""
+    export_dir = Path(export_dir)
+    if export_dir.is_dir():
+        files = sorted(export_dir.glob("*_APPRAISAL_INFO.TXT"))
+        if len(files) != 1:
+            raise FileNotFoundError(f"Expected one *_APPRAISAL_INFO.TXT in {export_dir}, found {len(files)}")
+        return files[0].stem, files[0].stat().st_mtime, lambda: open(files[0], "rb")
+    zpath = export_dir.with_name(export_dir.name + ".zip")
+    if not zpath.exists():
+        raise FileNotFoundError(f"Neither {export_dir} nor {zpath} exists")
+    with zipfile.ZipFile(zpath) as z:
+        members = [n for n in z.namelist() if n.endswith("_APPRAISAL_INFO.TXT")]
+    if len(members) != 1:
+        raise FileNotFoundError(f"Expected one *_APPRAISAL_INFO.TXT in {zpath}, found {len(members)}")
+
+    def opener():
+        z = zipfile.ZipFile(zpath)
+        return io.BufferedReader(z.open(members[0]), buffer_size=1 << 20)
+    return Path(members[0]).stem, zpath.stat().st_mtime, opener
 
 
 def _slim(export_dir, rebuild=False):
     """Slim per-export table (FIELDS only), cached as CSV; one row per prop_id."""
-    src = _info_file(export_dir)
-    cache = SLIM_DIR / f"{src.stem}_slim.csv"
-    if rebuild or not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
+    stem, mtime, open_src = _info_file(export_dir)
+    cache = SLIM_DIR / f"{stem}_slim.csv"
+    if rebuild or not cache.exists() or cache.stat().st_mtime < mtime:
         layout = {n: (s - 1, e) for n, s, e in
                   json.loads((HERE / "pacs_appraisal_export_layout.json").read_text())["APPRAISAL_INFO"]}
         slices = [layout[f] for f in FIELDS]
         SLIM_DIR.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(".tmp")
-        print(f"building {cache.name} from {src.name} (one-time scan)...")
-        with open(src, "rb") as f, open(tmp, "w", newline="", encoding="utf-8") as out:
+        print(f"building {cache.name} from {stem}.TXT (one-time scan)...")
+        with open_src() as f, open(tmp, "w", newline="", encoding="utf-8") as out:
             w = csv.writer(out)
             w.writerow(FIELDS)
             for raw in f:
@@ -141,9 +164,9 @@ def _protax_offsets():
     return idx.drop_duplicates("pID").set_index("pID")
 
 
-def _appeals(ids):
+def _records_indexed(ids):
+    """Yield (pid, record) by seeking in the unzipped JSON via the byte-offset index."""
     idx = _protax_offsets()
-    rows = []
     with open(PROTAX_JSON, "rb") as f:
         for pid in ids:
             if pid not in idx.index:
@@ -153,67 +176,111 @@ def _appeals(ids):
             rec = json.loads(f.read(int(length)).decode("utf-8").rstrip().rstrip(","))
             if rec.get("pID") != pid:
                 raise ValueError(f"protax index is out of date (pID {pid}); delete {PROTAX_INDEX} to rebuild")
-            # Net appraised: ownerValue holds each owner's share, so add it up across owners
-            ovs = [o["ownerValue"][0] if isinstance(o.get("ownerValue"), list) and o["ownerValue"]
-                   else o.get("ownerValue") or {} for o in rec.get("owners") or []]
+            yield pid, rec
 
-            def owner_sum(key):
-                vals = [v.get(key) for v in ovs if v.get(key) is not None]
-                return sum(vals) if vals else None
 
-            cur = owner_sum("ownerMarketValue")
-            pcts = [o.get("ownerPct") or 0 for o in rec.get("owners") or []]
-            pct = sum(pcts)
-            row = {"prop_id": pid, "net_appraised": owner_sum("ownerNetAppraisedValue"),
-                   "current_market": cur, "owner_count": len(pcts), "owner_pct": round(pct, 4) if pct else None}
+_REC_START = re.compile(rb'\n \{\r?\n  "pID": (\d+),')
 
-            def basis_factor(v, initial=False):
-                """Factor that puts an appeal value on the same basis as the current values (the total of the
-                owners listed in the record). Each owner's ownerValue holds only that owner's share, while an
-                appeal value can be for the listed owners, the whole property, or the one owner who appealed:
-                  530958  only one 50% owner listed, final 332,146 = whole property      -> x0.5
-                  6457    one 50% owner listed, initial 439,378 = whole property         -> x0.5
-                  7554    two 50% owners listed, initial 122,610 = one owner's share     -> x2
-                  586     two 50% owners listed, initial/final = whole = listed total    -> x1
-                Picks the candidate basis that lands closest to the current market value (for the initial value,
-                among those not below it)."""
-                positive = [q for q in pcts if q > 0]
-                if not v or not cur or not positive or (len(positive) == 1 and pct >= 99.99):
-                    return 1.0
-                cands = [1.0, pct / 100] + [pct / q for q in set(positive)]
-                if initial:
-                    # a protest doesn't raise the value: prefer bases where notice >= current (36804: 28/72% owners,
-                    # initial 1,968,868 -> 28% share = 7,031,671 notice, not 72% = 2,734,539 below the 4,219,003 final)
-                    cands = [f_ for f_ in cands if v * f_ >= cur - 2] or cands
-                return min(cands, key=lambda f_: (abs(math.log(v * f_ / cur)), f_ != 1.0))
 
-            def on_basis(v, f_):
-                if v is None or f_ == 1.0:
-                    return v
-                x = v * f_
-                return cur if abs(x - cur) <= 2 else round(x)
+def _records_zip_stream(ids, chunk=64 << 20):
+    """Yield (pid, record) for the wanted pIDs in one streaming pass over the JSON inside PROTAX_ZIP.
+    Records are cut at the top-level ' {' / '  "pID": N,' lines; only wanted ones are parsed (first
+    occurrence of a pID, like the index). Stops early once every wanted pID has been found."""
+    wanted = set(int(i) for i in ids)
+    found = {}
 
-            # CLERICAL records are CAD value corrections, not protests (usually a copy of an AGREEMENT,
-            # sometimes the only record, e.g. 1008022) -> ignored
-            aps = sorted((a for a in rec.get("appeals") or [] if a.get("pYear") == APPEAL_YEAR
-                          and (a.get("appealStatus") or "").strip() not in NOT_PROTEST),
-                         key=lambda a: a["appealID"])
-            if aps:
-                # initial value from the first appeal; final from the latest finalized one
-                # (unfinalized appeals, e.g. SCHEDULED / FILED, carry finalMarketValue = 0)
-                done = [a for a in aps if a.get("finalized") and a.get("finalMarketValue")]
-                fi = basis_factor(aps[0].get("initialMarketValue"), initial=True)
-                ff = basis_factor(done[-1]["finalMarketValue"]) if done else 1.0
-                row.update({
-                    "initial_market": on_basis(aps[0].get("initialMarketValue"), fi),
-                    "final_market": on_basis(done[-1]["finalMarketValue"], ff) if done else None,
-                    "basis_adjusted": fi != 1.0 or ff != 1.0,
-                    "appeal_id": aps[0].get("appealID"),
-                    "appeal_type": aps[0].get("appealType"),
-                    "appeal_status": " / ".join(dict.fromkeys((x.get("appealStatus") or "").strip() for x in aps)),
-                    "appeal_count": len(aps),
-                })
-            rows.append(row)
+    def take(blob):
+        rec = json.loads(blob.decode("utf-8").strip().rstrip("]").rstrip().rstrip(","))
+        found.setdefault(rec["pID"], rec)
+
+    print(f"streaming {PROTAX_ZIP.name} for {len(wanted)} pIDs (one pass, no extraction)...")
+    with zipfile.ZipFile(PROTAX_ZIP) as z:
+        member = next(n for n in z.namelist() if n.endswith(".json"))
+        with z.open(member) as f:
+            buf = b""
+            while wanted - found.keys():
+                data = f.read(chunk)
+                buf += data
+                ms = list(_REC_START.finditer(buf))
+                if not data:   # EOF: the last record runs to the closing ']'
+                    if ms and int(ms[-1].group(1)) in wanted:
+                        take(buf[ms[-1].start():])
+                    break
+                for m, nxt in zip(ms, ms[1:]):
+                    if int(m.group(1)) in wanted:
+                        take(buf[m.start():nxt.start()])
+                buf = buf[ms[-1].start():] if ms else buf
+    for pid in ids:
+        if pid in found:
+            yield pid, found[pid]
+
+
+def _appeals(ids):
+    rows = []
+    records = _records_indexed(ids) if PROTAX_JSON.exists() or not PROTAX_ZIP.exists() \
+        else _records_zip_stream(ids)
+    for pid, rec in records:
+        # Net appraised: ownerValue holds each owner's share, so add it up across owners
+        ovs = [o["ownerValue"][0] if isinstance(o.get("ownerValue"), list) and o["ownerValue"]
+               else o.get("ownerValue") or {} for o in rec.get("owners") or []]
+
+        def owner_sum(key):
+            vals = [v.get(key) for v in ovs if v.get(key) is not None]
+            return sum(vals) if vals else None
+
+        cur = owner_sum("ownerMarketValue")
+        pcts = [o.get("ownerPct") or 0 for o in rec.get("owners") or []]
+        pct = sum(pcts)
+        row = {"prop_id": pid, "net_appraised": owner_sum("ownerNetAppraisedValue"),
+               "current_market": cur, "owner_count": len(pcts), "owner_pct": round(pct, 4) if pct else None}
+
+        def basis_factor(v, initial=False):
+            """Factor that puts an appeal value on the same basis as the current values (the total of the
+            owners listed in the record). Each owner's ownerValue holds only that owner's share, while an
+            appeal value can be for the listed owners, the whole property, or the one owner who appealed:
+              530958  only one 50% owner listed, final 332,146 = whole property      -> x0.5
+              6457    one 50% owner listed, initial 439,378 = whole property         -> x0.5
+              7554    two 50% owners listed, initial 122,610 = one owner's share     -> x2
+              586     two 50% owners listed, initial/final = whole = listed total    -> x1
+            Picks the candidate basis that lands closest to the current market value (for the initial value,
+            among those not below it)."""
+            positive = [q for q in pcts if q > 0]
+            if not v or not cur or not positive or (len(positive) == 1 and pct >= 99.99):
+                return 1.0
+            cands = [1.0, pct / 100] + [pct / q for q in set(positive)]
+            if initial:
+                # a protest doesn't raise the value: prefer bases where notice >= current (36804: 28/72% owners,
+                # initial 1,968,868 -> 28% share = 7,031,671 notice, not 72% = 2,734,539 below the 4,219,003 final)
+                cands = [f_ for f_ in cands if v * f_ >= cur - 2] or cands
+            return min(cands, key=lambda f_: (abs(math.log(v * f_ / cur)), f_ != 1.0))
+
+        def on_basis(v, f_):
+            if v is None or f_ == 1.0:
+                return v
+            x = v * f_
+            return cur if abs(x - cur) <= 2 else round(x)
+
+        # CLERICAL records are CAD value corrections, not protests (usually a copy of an AGREEMENT,
+        # sometimes the only record, e.g. 1008022) -> ignored
+        aps = sorted((a for a in rec.get("appeals") or [] if a.get("pYear") == APPEAL_YEAR
+                      and (a.get("appealStatus") or "").strip() not in NOT_PROTEST),
+                     key=lambda a: a["appealID"])
+        if aps:
+            # initial value from the first appeal; final from the latest finalized one
+            # (unfinalized appeals, e.g. SCHEDULED / FILED, carry finalMarketValue = 0)
+            done = [a for a in aps if a.get("finalized") and a.get("finalMarketValue")]
+            fi = basis_factor(aps[0].get("initialMarketValue"), initial=True)
+            ff = basis_factor(done[-1]["finalMarketValue"]) if done else 1.0
+            row.update({
+                "initial_market": on_basis(aps[0].get("initialMarketValue"), fi),
+                "final_market": on_basis(done[-1]["finalMarketValue"], ff) if done else None,
+                "basis_adjusted": fi != 1.0 or ff != 1.0,
+                "appeal_id": aps[0].get("appealID"),
+                "appeal_type": aps[0].get("appealType"),
+                "appeal_status": " / ".join(dict.fromkeys((x.get("appealStatus") or "").strip() for x in aps)),
+                "appeal_count": len(aps),
+            })
+        rows.append(row)
     cols = ["prop_id", "net_appraised", "current_market", "owner_count", "owner_pct", "basis_adjusted",
             "initial_market", "final_market",
             "appeal_id", "appeal_type", "appeal_status", "appeal_count"]

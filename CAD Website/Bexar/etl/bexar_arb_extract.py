@@ -23,8 +23,10 @@ KEEP = {0: "prop_id", 1: "geo_id", 2: "year", 3: "case_id", 5: "hood_cd", 7: "st
         70: "final_market", 73: "final_assessed"}
 
 rows, buf, bad = [], None, 0
-p = subprocess.Popen(["unzip", "-p", str(Z), "FID_ARBExport.txt"], stdout=subprocess.PIPE)
-for line in io.TextIOWrapper(p.stdout, encoding="latin-1"):
+TXT = Z.with_suffix("") / "FID_ARBExport.txt"     # use the unzipped folder if present, else read from the zip
+src = open(TXT, "rb") if TXT.exists() else \
+    subprocess.Popen(["unzip", "-p", str(Z), "FID_ARBExport.txt"], stdout=subprocess.PIPE).stdout
+for line in io.TextIOWrapper(src, encoding="latin-1"):
     line = line.rstrip("\r\n")
     buf = line if buf is None else buf + " " + line
     parts = buf.split("|")
@@ -37,6 +39,7 @@ for line in io.TextIOWrapper(p.stdout, encoding="latin-1"):
     if y.isdigit() and int(y) >= 2022:
         rows.append([parts[i].strip() for i in KEEP])
 d = pd.DataFrame(rows, columns=list(KEEP.values()))
+(ROOT / "output").mkdir(exist_ok=True)
 d.to_csv(ROOT / "output" / "bexar_arb_2022_2026.csv.gz", index=False)
 print(f"{len(d):,} protests 2022+ | rows with extra fields: {bad}")
 print(d.groupby("year").agg(rows=("prop_id", "size"), props=("prop_id", "nunique")).to_string())

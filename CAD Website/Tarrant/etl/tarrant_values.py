@@ -11,6 +11,8 @@ Sources (CAD Website/Tarrant/Data):
                                             picked by name: latest roll values and agents of record (R / P / MH)
     AgentSummaryData_2025/AgentSummaryData_1_Account.txt
                                             despite the folder name, tax year 2026 (Oct 27): notice appraised value
+Each source may be zipped (<file>.zip, or <folder>.zip for the export and Agent Summary): the plain file is used
+if it exists, else the member is read straight from the zip (no extraction).
 The rolls and the export are scanned once and their needed columns cached in output/slim/ (rebuilt when the
 file changes). Roll values come from the export first, then the Nov R roll, then the Oct roll.
 
@@ -65,7 +67,9 @@ an account whose only 2026 cases are those counts as not protested.
 """
 
 import csv
+import fnmatch
 import sys
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -105,10 +109,41 @@ def num(s):
     return pd.to_numeric(s, errors="coerce")
 
 
+# ---------- zipped sources: use the plain file if it exists, else read the member straight from the .zip ----------
+
+def _src(path):
+    """path if it exists, else the same file inside <name>.zip (member <name>) or <folder>.zip (member
+    <folder>/<name>) as a zipfile.Path; the plain path when neither exists."""
+    path = Path(path)
+    if path.exists():
+        return path
+    for z, member in ((path.with_name(path.name + ".zip"), path.name),
+                      (path.parent.with_name(path.parent.name + ".zip"), f"{path.parent.name}/{path.name}")):
+        if z.exists() and member in zipfile.ZipFile(z).namelist():
+            return zipfile.Path(z, at=member)
+    return path
+
+
+def _open(src, encoding):
+    return src.open("r", encoding=encoding) if isinstance(src, zipfile.Path) else open(src, encoding=encoding)
+
+
+def _mtime(src):
+    return Path(src.root.filename if isinstance(src, zipfile.Path) else src).stat().st_mtime
+
+
 def latest_export():
-    """Newest *_APPRAISAL_INFO.TXT in EXPORT_DIR (file names start with the export date), or None."""
+    """Newest *_APPRAISAL_INFO.TXT in EXPORT_DIR, or in EXPORT_DIR.zip when the folder isn't extracted (file names
+    start with the export date), or None."""
     files = sorted(EXPORT_DIR.glob("*_APPRAISAL_INFO.TXT"))
-    return files[-1] if files else None
+    if files:
+        return files[-1]
+    z = EXPORT_DIR.with_name(EXPORT_DIR.name + ".zip")
+    if not z.exists():
+        return None
+    names = sorted(n for n in zipfile.ZipFile(z).namelist()
+                   if fnmatch.fnmatch(n.rsplit("/", 1)[-1], "*_APPRAISAL_INFO.TXT"))
+    return zipfile.Path(z, at=names[-1]) if names else None
 
 
 # ---------- appraisal export (fixed width, cached slim) ----------
@@ -118,11 +153,11 @@ def _slim_export(src, rebuild=False):
     the value split by ownership share: the rows are summed. Minerals (MN) are dropped. A market value of 0 is
     treated as missing (93 accounts, mostly supplement 500000) so the roll is used instead."""
     cache = SLIM_DIR / f"{src.stem}_slim.csv"
-    if rebuild or not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
+    if rebuild or not cache.exists() or cache.stat().st_mtime < _mtime(src):
         print(f"building {cache.name} from {src.name} (one-time scan)...")
         SLIM_DIR.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(".tmp")
-        with open(src, encoding="latin-1") as f, open(tmp, "w", newline="", encoding="utf-8") as out:
+        with _open(src, "latin-1") as f, open(tmp, "w", newline="", encoding="utf-8") as out:
             w = csv.writer(out)
             w.writerow([k for k, _, _ in EXPORT_FIELDS])
             for line in f:
@@ -157,10 +192,12 @@ def _agent_summary():
     or isn't tax year 2026."""
     cols = ["MarketValue", "AppraisedValue"]
     empty = pd.DataFrame(columns=cols, index=pd.Index([], name="prop_id", dtype="int64"), dtype="Int64")
-    if not AGENT_SUMMARY.exists():
+    src = _src(AGENT_SUMMARY)
+    if not src.exists():
         return empty
-    df = pd.read_csv(AGENT_SUMMARY, sep="|", encoding="utf-16", dtype=str, keep_default_na=False,
-                     usecols=["TaxYear", "AccountNumber"] + cols)
+    with src.open("rb") as f:
+        df = pd.read_csv(f, sep="|", encoding="utf-16", dtype=str, keep_default_na=False,
+                         usecols=["TaxYear", "AccountNumber"] + cols)
     df = df[num(df["TaxYear"]).eq(APPEAL_YEAR)]
     if df.empty:
         return empty
@@ -188,11 +225,11 @@ def _slim_roll(src, rebuild=False):
     """Account_Num -> RP, Total_Value, Appraised_Value. One row per account: duplicates (one per deed
     instrument, values identical) keep the latest Instrument_No."""
     cache = SLIM_DIR / f"{src.stem}_slim.csv"
-    if rebuild or not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
+    if rebuild or not cache.exists() or cache.stat().st_mtime < _mtime(src):
         print(f"building {cache.name} from {src.name} (one-time scan)...")
         SLIM_DIR.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(".tmp")
-        with open(src, encoding="latin-1") as f, open(tmp, "w", newline="", encoding="utf-8") as out:
+        with _open(src, "latin-1") as f, open(tmp, "w", newline="", encoding="utf-8") as out:
             hdr = [h.strip() for h in f.readline().rstrip("\r\n").split("|")]
             pos = [hdr.index(c) for c in ROLL_FIELDS]
             w = csv.writer(out)
@@ -216,10 +253,11 @@ def _slim_roll(src, rebuild=False):
 def _agent_names():
     """agentID -> most common AppellantName on Agent-type cases (2026, then 2025 for IDs missing in 2026)."""
     names = {}
-    for path in (ARB, ARB_2025):
+    for path in (_src(ARB), _src(ARB_2025)):
         if not path.exists():
             continue
-        x = pd.read_csv(path, dtype=str, keep_default_na=False, usecols=["agentID", "AppellantType", "AppellantName"])
+        with path.open("rb") as f:
+            x = pd.read_csv(f, dtype=str, keep_default_na=False, usecols=["agentID", "AppellantType", "AppellantName"])
         x = x[x.AppellantType.eq("Agent") & x.agentID.str.strip().ne("") & x.AppellantName.str.strip().ne("")]
         for k, v in x.groupby(x.agentID.str.strip()).AppellantName.agg(lambda s: s.value_counts().index[0]).items():
             names.setdefault(k, v.strip())
@@ -228,7 +266,8 @@ def _agent_names():
 
 def _cases(ids):
     """One row per account with a real 2026 case: the deciding case plus account-level agent / status lists."""
-    a = pd.read_csv(ARB, dtype=str).drop_duplicates()
+    with _src(ARB).open("rb") as f:
+        a = pd.read_csv(f, dtype=str).drop_duplicates()
     a = a[num(a.pYear).eq(APPEAL_YEAR)].copy()
     a["prop_id"] = num(a.pID.str.strip().str.lstrip("0")).astype("Int64")
     a = a[a.prop_id.isin(ids) & ~a.CaseStatus.isin(NOT_PROTEST)].copy()
@@ -263,8 +302,8 @@ COLS = ["prop_id", "appraised_value", "appraised_source", "market_value", "final
 def get_values(ids, out_csv=None):
     ids = pd.Index(pd.unique(pd.Series(list(ids)).astype(str).str.strip().str.lstrip("0").astype("int64")),
                    name="prop_id")
-    oct_ = _slim_roll(ROLL).reindex(ids)
-    nov = _slim_roll(ROLL_R).reindex(ids)
+    oct_ = _slim_roll(_src(ROLL)).reindex(ids)
+    nov = _slim_roll(_src(ROLL_R)).reindex(ids)
     src = latest_export()
     exp_cols = ["market_value", "appraised_val", "prop_type_cd", "ca_agent_id", "ca_agent_name", "arb_agent_id",
                 "arb_agent_name"]

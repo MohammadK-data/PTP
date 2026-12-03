@@ -2,7 +2,8 @@
 in the same columns as dallas_values_2026.csv (so the shared Book & totals, summary and search scripts work).
 
 Sources
-    ~/Downloads/County_Protest_Data/Rockwall/rockwall_protests_2023-2026.csv   developers' file (Oct 14), 2026 rows
+    Data/rockwall_protests_2023-2026.csv(.zip)   developers' file (Oct 14), 2026 rows
+        (falls back to ~/Downloads/County_Protest_Data/Rockwall/ if it is not in Data/ yet)
         Rockwall publishes no protest list, so this is the only complete one.
     Data/RCAD PRELIM 2026 APP ROLL 05_26_2026   PACS export, agents of record after the filing deadline
     Data/RCAD ADJ 2026 (RC6) APP ROLL 100726     PACS export Oct 9: agents now, address, owner, market value
@@ -23,7 +24,11 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA, OUT = ROOT / "Data", ROOT / "output"
-DEV = Path.home() / "Downloads/County_Protest_Data/Rockwall/rockwall_protests_2023-2026.csv"
+DEV_NAME = "rockwall_protests_2023-2026.csv"
+# developers' protest file: Data/ first (plain or zipped like the other CAD files), else the old Downloads copy
+DEV = next((p for p in (DATA / DEV_NAME, DATA / f"{DEV_NAME}.zip",
+                        Path.home() / "Downloads/County_Protest_Data/Rockwall" / DEV_NAME) if p.exists()),
+           DATA / f"{DEV_NAME}.zip")
 LAYOUT = json.load(open(ROOT.parent / "Denton/etl/pacs_appraisal_export_layout.json"))
 OURS = {"1044073", "1044084"}
 INFO_F = ["prop_id", "prop_type_cd", "sup_num", "py_owner_name", "situs_num", "situs_street_prefx", "situs_street",

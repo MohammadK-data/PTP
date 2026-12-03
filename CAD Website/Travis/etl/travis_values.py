@@ -3,6 +3,8 @@
 Source: Data/Travis-protaxExport-20261006.json (~30 GB). Each property is read by seeking to it
 via output/protax_review/protax_index_20261006.csv (built once, a few minutes, if missing;
 shared with travis_lookup.py, which shows the full detail for one property).
+If only Data/Travis-protaxExport-20261006.json.zip exists, the zip's JSON member is read in one
+streaming pass instead (no unzip, no index), keeping only the requested pIDs.
 
     from travis_values import get_values, get_values_from_file
     df = get_values([100012, 100028])
@@ -37,7 +39,10 @@ None of them is a clerical correction, so every 2026 appeal counts as a protest.
 
 import json
 import math
+import re
 import sys
+import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +52,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))           # so travis_lookup imports when used from another folder
 TRAVIS = HERE.parent
 PROTAX_JSON = TRAVIS / "Data" / "Travis-protaxExport-20261006.json"
+PROTAX_ZIP = PROTAX_JSON.with_name(PROTAX_JSON.name + ".zip")      # used when the .json isn't unzipped
 PROTAX_INDEX = TRAVIS / "output" / "protax_review" / "protax_index_20261006.csv"
 APPEAL_YEAR = 2026
 NOT_PROTEST = set()      # appeal statuses that are corrections, not protests (none known for Travis)
@@ -61,6 +67,74 @@ def _offsets():
         travis_lookup.build_index(str(PROTAX_JSON))
     idx = pd.read_csv(PROTAX_INDEX, usecols=["pID", "offset", "length"])
     return idx.drop_duplicates("pID").set_index("pID")
+
+
+# ---------- streaming pass over the zipped JSON (no unzip, no index) ----------
+
+# Same record layout travis_lookup.iter_raw relies on: a record starts with the line ' {' followed by
+# '  "pID": N,' and ends with the line ' }' / ' },' (only top-level records sit at that indentation).
+_REC_START = re.compile(rb'\n \{\n  "pID": (\d+),')
+_REC_END = b"\n }"
+
+
+def _scan_zip(pids, chunk=64 << 20):
+    """{pID: record} for the wanted pIDs, in one pass over the JSON member of PROTAX_ZIP (~10 min).
+    The first record of a pID is kept (as with the index)."""
+    left, found = set(pids), {}
+    t0, done = time.time(), 0
+    with zipfile.ZipFile(PROTAX_ZIP) as z:
+        member = next(n for n in z.namelist() if n.lower().endswith(".json"))
+        print(f"scanning {PROTAX_ZIP.name}/{member} for {len(left)} pIDs (one streaming pass)...",
+              file=sys.stderr, flush=True)
+        with z.open(member) as f:
+            buf = b""
+            while left:
+                data = f.read(chunk)
+                buf += data
+                keep = max(0, len(buf) - 64)           # tail kept for a start marker cut by the chunk edge
+                for m in _REC_START.finditer(buf):
+                    if m.end() >= len(buf):
+                        keep = m.start()
+                        break
+                    pid = int(m.group(1))
+                    if pid not in left:
+                        continue
+                    end = buf.find(_REC_END, m.end())
+                    if end < 0:                        # record continues in the next chunk
+                        keep = m.start()
+                        break
+                    found[pid] = json.loads(buf[m.start() + 1:end + len(_REC_END)])
+                    left.discard(pid)
+                if not data:
+                    break
+                done += len(data)
+                buf = buf[keep:]
+                if done % (2 << 30) < chunk:
+                    print(f"  {done / 2**30:,.0f} GB, {len(found)} found, {time.time() - t0:,.0f}s",
+                          file=sys.stderr, flush=True)
+    print(f"  done: {len(found)} of {len(pids)} found, {time.time() - t0:,.0f}s", file=sys.stderr, flush=True)
+    return found
+
+
+def _records(ids):
+    """{pID: record} from the unzipped JSON + index if the JSON exists, else from the zip."""
+    if not PROTAX_JSON.exists():
+        if not PROTAX_ZIP.exists():
+            raise FileNotFoundError(f"neither {PROTAX_JSON} nor {PROTAX_ZIP} exists")
+        return _scan_zip(ids)
+    idx = _offsets()
+    found = {}
+    with open(PROTAX_JSON, "rb") as f:
+        for pid in ids:
+            if pid not in idx.index:
+                continue
+            off, length = idx.loc[pid, ["offset", "length"]]
+            f.seek(int(off))
+            rec = json.loads(f.read(int(length)).decode("utf-8").rstrip().rstrip(","))
+            if rec.get("pID") != pid:
+                raise ValueError(f"protax index is out of date (pID {pid}); delete {PROTAX_INDEX} to rebuild")
+            found[pid] = rec
+    return found
 
 
 # ---------- per-record extraction ----------
@@ -163,21 +237,15 @@ COLS = ["prop_id", "appraised_value", "market_value", "final_value", "final_sour
 
 def get_values(ids, out_csv=None):
     ids = list(pd.unique(pd.Series(list(ids)).astype(str).str.strip().astype("int64")))
-    idx = _offsets()
+    recs = _records([int(i) for i in ids])
     rows = []
-    with open(PROTAX_JSON, "rb") as f:
-        for pid in ids:
-            if pid not in idx.index:
-                rows.append({"prop_id": pid, "found": False})
-                continue
-            off, length = idx.loc[pid, ["offset", "length"]]
-            f.seek(int(off))
-            rec = json.loads(f.read(int(length)).decode("utf-8").rstrip().rstrip(","))
-            if rec.get("pID") != pid:
-                raise ValueError(f"protax index is out of date (pID {pid}); delete {PROTAX_INDEX} to rebuild")
-            r = _extract(rec)
-            r["found"] = True
-            rows.append(r)
+    for pid in ids:
+        if pid not in recs:
+            rows.append({"prop_id": pid, "found": False})
+            continue
+        r = _extract(recs[pid])
+        r["found"] = True
+        rows.append(r)
 
     res = pd.DataFrame(rows)
     for c in ["current_appraised", "current_market", "initial_appraised", "initial_market", "final_market",
@@ -268,7 +336,7 @@ def get_values_from_file(path, id_col=None, out_csv=None):
 
     out_csv = Path(out_csv) if out_csv else path.with_name(f"{path.stem}_values.csv")
     res.to_csv(out_csv, index=False)
-    print(f"{res['valid_id'].sum()} valid IDs | {res['found'].sum()} found in {PROTAX_JSON.name} | "
+    print(f"{res['valid_id'].sum()} valid IDs | {res['found'].sum()} found in {PROTAX_JSON.name if PROTAX_JSON.exists() else PROTAX_ZIP.name} | "
           f"{res['has_appeal'].sum()} with a {APPEAL_YEAR} appeal | total reduction "
           f"{res['reduction'].sum():,}\nsaved {out_csv}")
     return res

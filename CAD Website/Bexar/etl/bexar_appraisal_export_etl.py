@@ -8,6 +8,8 @@ non-blank trailing character is counted and reported.
 
 Usage (from the Bexar folder):
     python3 -I etl/bexar_appraisal_export_etl.py "Data/2026 Appraisal Data Export as of 2026-10-08_Sup 298/....zip" [RECORD ...]
+    python3 -I etl/bexar_appraisal_export_etl.py "Data/2026 Appraisal Data Export as of 2026-10-08_Sup 298.zip" [RECORD ...]
+        (the downloaded zip as is: the PACS export inside it is read as a nested zip)
 """
 import csv, gzip, io, json, subprocess, sys, time, zipfile
 from datetime import datetime
@@ -27,6 +29,13 @@ def main():
     z = zipfile.ZipFile(zpath)
     # stream members with the system unzip: the March zip uses Deflate64, which Python's zipfile can't read
     member = lambda name: subprocess.Popen(["unzip", "-p", str(zpath), name], stdout=subprocess.PIPE).stdout
+    if not any(n.endswith("APPRAISAL_HEADER.TXT") for n in z.namelist()):
+        # BCAD's download zip: metadata files plus the PACS export as a nested zip of the same name.
+        # Open the nested zip in place (no extraction) and stream its members with zipfile.
+        inner = next(n for n in z.namelist() if n.lower().endswith(".zip"))
+        print("nested export zip:", inner, flush=True)
+        z = zipfile.ZipFile(z.open(inner))
+        member = z.open
     hdr = member(next(n for n in z.namelist() if n.endswith("APPRAISAL_HEADER.TXT"))).read().decode("latin-1")
     run_date = datetime.strptime(hdr[:10], "%m/%d/%Y").strftime("%Y-%m-%d"); year = hdr[56:60]
     OUT.mkdir(exist_ok=True)

@@ -42,7 +42,8 @@ Columns returned (one row per prop_id):
     check_values       protested and notice missing/<=0, or final more than 25% above notice -> look by hand
     has_appeal, found  False if no 2026 value protest / prop_id not in the roll or the ARB file
 
-Only value protests (prot_type 25PROT) count. Exemption protests (25EX46.66), 25.25 motions, ADR / arbitration
+Value protests (prot_type 25PROT) count, and so do exemption protests (25EX46.66) whose final market value
+differs from the notice value (the ARB / CAD changed the value anyway). Other exemption protests, 25.25 motions, ADR / arbitration
 records and DELDUP (duplicate, deleted) protests are ignored.
 """
 
@@ -101,7 +102,12 @@ def _slim_roll(rebuild=False):
 
 def _protests(ids):
     a = pd.read_csv(ARB, dtype=str, keep_default_na=False)
-    a = a[a.year.eq(APPEAL_YEAR) & a.prot_type.eq("25PROT")].copy()
+    a = a[a.year.eq(APPEAL_YEAR)].copy()
+    # value protests, plus exemption protests (25EX46.66) where the ARB / CAD still changed the value:
+    # 409836 (VA 48,000 -> 46,020) and 203137 (ORD.A 230,000 -> 225,000) were filed only as 25EX46.66
+    bm, fm = num(a.begin_market), num(a.final_market)
+    ex_changed = a.prot_type.eq("25EX46.66") & (bm > 0) & (fm > 0) & bm.ne(fm)
+    a = a[a.prot_type.eq("25PROT") | ex_changed].copy()
     a["prop_id"] = _pid(a.prop_id)
     a = a[a.prop_id.isin(ids)].copy()
     a["path"] = a.prot_status.map(path_of)

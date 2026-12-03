@@ -23,9 +23,13 @@ Rules (DCAD "ARB Data Descriptions 08-16-16")
     Filed by: OWNER_PROTEST_IND N = the tax agent filed, Y = the owner.
     Same mapping the developers' Dallas file uses (it labels F rows ARB hearing, incl. "ARB order at the informal value").
 
+The raw files may be kept zipped: open_source() reads a member straight from the zip (Data/<folder>.zip, e.g.
+DCAD2026_CURRENT.zip, dcad_download_20261114.zip) when the plain file isn't there.
+
 Output: output/dallas_values_2026.csv
 Run:    .venv/bin/python -I "CAD Website/Dallas/etl/dallas_values_2026_build.py"
 """
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -47,13 +51,38 @@ def num(s):
     return pd.to_numeric(s, errors="coerce")
 
 
+_ZIPS = {}
+
+
+def open_source(rel):
+    """Data/<rel> if the plain file exists, else that file read straight from a zip in Data/: the zip is named
+    after one of rel's folders, outermost first (dcad_download_20261114/ARB_ARCHIVE/ARB_ARCHIVE.CSV ->
+    dcad_download_20261114.zip, else ARB_ARCHIVE.zip), member matched case-insensitively with or without that
+    folder prefix. Returns a Path or an open zip member (both work with pandas.read_csv)."""
+    rel = Path(rel)
+    if (DATA / rel).exists():
+        return DATA / rel
+    parts = rel.parts
+    for i in range(len(parts) - 1):                 # folder parts[i] -> <folder>.zip, in place or at the top of Data
+        for zp in dict.fromkeys(base / (parts[i] + ext) for base in (DATA.joinpath(*parts[:i]), DATA)
+                                for ext in (".zip", ".ZIP")):
+            if not zp.exists():
+                continue
+            zf = _ZIPS.setdefault(str(zp), zipfile.ZipFile(zp))
+            want = {"/".join(parts[i:]).lower(), "/".join(parts[i + 1:]).lower()}
+            for m in zf.namelist():
+                if m.lower() in want:
+                    return zf.open(m)
+    raise FileNotFoundError(f"{rel}: not in {DATA} as a file or inside a zip")
+
+
 def read_arb(path, src):
     parts = []
     for ch in pd.read_csv(path, dtype=str, keep_default_na=False, usecols=lambda c: c in ARB_COLS, chunksize=500_000):
         parts.append(ch[ch.PROTEST_YR.str.strip().eq(YEAR)])
     a = pd.concat(parts).apply(lambda s: s.str.strip())
     a["src"] = src
-    print(f"{path.name}: {len(a):,} {YEAR} rows")
+    print(f"{Path(str(getattr(path, 'name', path))).name}: {len(a):,} {YEAR} rows")
     return a
 
 
@@ -68,43 +97,60 @@ def classify(a):
     return path, notice, final
 
 
-def main():
-    arch = read_arb(DL / "ARB_ARCHIVE/ARB_ARCHIVE.CSV", "archive Jul 20")
-    cur = read_arb(DL / "ARB_CURRENT/ARB_CURRENT.csv", "current Nov 9")
+def protest_rows(cur, arch, keep_changed_exempt=False):
+    """2026 protest rows (read_arb output of ARB_CURRENT and ARB_ARCHIVE) -> the rows that count, classified.
+    ARB_CURRENT wins per account; exemption-only protests and 25.25 motions are dropped.
+    keep_changed_exempt: keep an exemption-only row when it still changed the value (a closed row whose final is
+    above 0 and differs from the notice), e.g. 003414000E05A0900: ARB panel 715,000 on a 729,580 notice."""
     a = pd.concat([cur, arch[~arch.ACCOUNT_NUM.isin(set(cur.ACCOUNT_NUM))]], ignore_index=True)
     p2525 = a[[c for c in a.columns if c.startswith("P2525")]].eq("Y").any(axis=1)
-    a = a[~a.PROTEST_RCVD_CDX.eq("X") & ~p2525].copy()
     a["path"], a["notice"], a["final"] = classify(a)
+    exempt = a.PROTEST_RCVD_CDX.eq("X")
+    if keep_changed_exempt:
+        changed = a.path.ne("Open") & (a.notice > 0) & (a.final > 0) & ((a.final - a.notice).abs() > 3)
+        exempt = exempt & ~changed
+    a = a[~exempt & ~p2525].copy()
     a["rank"] = a.path.map({"Informal": 0, "ARB": 0, "Open": 1, "Withdrawn": 2, "Dismissed": 2})
     a["our_row"] = a.AUTH_TAX_REP_ID.eq(OUR)
-    ours = set(a.loc[a.our_row, "ACCOUNT_NUM"])
     a["n_rows"] = a.groupby("ACCOUNT_NUM").ACCOUNT_NUM.transform("size")
+    return a
+
+
+def pick_protests(a):
+    """One row per account: ours first, then settled > open > no result, then the lowest final."""
+    ours = set(a.loc[a.our_row, "ACCOUNT_NUM"])
     a = a[~a.ACCOUNT_NUM.isin(ours) | a.our_row]
-    p = a.sort_values(["ACCOUNT_NUM", "rank", "final"]).drop_duplicates("ACCOUNT_NUM").copy()
+    return a.sort_values(["ACCOUNT_NUM", "rank", "final"]).drop_duplicates("ACCOUNT_NUM").copy()
+
+
+def main():
+    arch = read_arb(open_source("dcad_download_20261114/ARB_ARCHIVE/ARB_ARCHIVE.CSV"), "archive Jul 20")
+    cur = read_arb(open_source("dcad_download_20261114/ARB_CURRENT/ARB_CURRENT.csv"), "current Nov 9")
+    p = pick_protests(protest_rows(cur, arch))
     print(f"protests: {len(p):,} accounts; ours {p.our_row.sum():,}; {p.path.value_counts().to_dict()}")
 
     # ---- roll attributes
-    yr = pd.read_csv(DATA / "DCAD2026_CURRENT/ACCOUNT_APPRL_YEAR.CSV", dtype=str, keep_default_na=False,
+    yr = pd.read_csv(open_source("DCAD2026_CURRENT/ACCOUNT_APPRL_YEAR.CSV"), dtype=str, keep_default_na=False,
                      usecols=["ACCOUNT_NUM", "TOT_VAL", "TAXPAYER_REP", "SPTD_CODE", "DIVISION_CD", "CITY_JURIS_DESC"])
-    cert = pd.read_csv(DATA / "DCAD2026_CERTIFIED_07232026/ACCOUNT_APPRL_YEAR.CSV", dtype=str, keep_default_na=False,
+    cert = pd.read_csv(open_source("DCAD2026_CERTIFIED_07232026/ACCOUNT_APPRL_YEAR.CSV"), dtype=str, keep_default_na=False,
                        usecols=["ACCOUNT_NUM", "TOT_VAL", "TAXPAYER_REP", "SPTD_CODE", "DIVISION_CD", "CITY_JURIS_DESC"])
     # accounts still under protest when the 2026 files were cut are missing from both; take state code from 2027
-    nxt = pd.read_csv(DATA / "DCAD2027_CURRENT/ACCOUNT_APPRL_YEAR.CSV", dtype=str, keep_default_na=False,
+    nxt = pd.read_csv(open_source("DCAD2027_CURRENT/ACCOUNT_APPRL_YEAR.CSV"), dtype=str, keep_default_na=False,
                       usecols=["ACCOUNT_NUM", "TOT_VAL", "TAXPAYER_REP", "SPTD_CODE", "DIVISION_CD", "CITY_JURIS_DESC"])
     nxt["TOT_VAL"], nxt["TAXPAYER_REP"] = "", ""                    # 2027 value and rep are not 2026 facts
     yr = pd.concat([yr, cert[~cert.ACCOUNT_NUM.isin(set(yr.ACCOUNT_NUM))]])
     yr = pd.concat([yr, nxt[~nxt.ACCOUNT_NUM.isin(set(yr.ACCOUNT_NUM))]]).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
 
-    info = pd.read_csv(DATA / "DCAD2026_CURRENT/ACCOUNT_INFO.CSV", dtype=str, keep_default_na=False,
+    info = pd.read_csv(open_source("DCAD2026_CURRENT/ACCOUNT_INFO.CSV"), dtype=str, keep_default_na=False,
                        usecols=["ACCOUNT_NUM", "OWNER_NAME1", "STREET_NUM", "FULL_STREET_NAME", "UNIT_ID", "PROPERTY_CITY",
                                 "PROPERTY_ZIPCODE", "NBHD_CD"]).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
-    res = pd.read_csv(DATA / "DCAD2026_CURRENT/RES_DETAIL.CSV", dtype=str, keep_default_na=False,
+    res = pd.read_csv(open_source("DCAD2026_CURRENT/RES_DETAIL.CSV"), dtype=str, keep_default_na=False,
                       usecols=["ACCOUNT_NUM", "YR_BUILT", "TOT_LIVING_AREA_SF"]).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
-    info2 = pd.read_csv(DATA / "DCAD2027_CURRENT/ACCOUNT_INFO.CSV", dtype=str, keep_default_na=False, usecols=list(info.columns.insert(0, "ACCOUNT_NUM"))).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
+    info2 = pd.read_csv(open_source("DCAD2027_CURRENT/ACCOUNT_INFO.CSV"), dtype=str, keep_default_na=False, usecols=list(info.columns.insert(0, "ACCOUNT_NUM"))).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
     info = pd.concat([info, info2[~info2.index.isin(info.index)]])
-    res2 = pd.read_csv(DATA / "DCAD2027_CURRENT/RES_DETAIL.CSV", dtype=str, keep_default_na=False, usecols=["ACCOUNT_NUM", "YR_BUILT", "TOT_LIVING_AREA_SF"]).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
+    res2 = pd.read_csv(open_source("DCAD2027_CURRENT/RES_DETAIL.CSV"), dtype=str, keep_default_na=False, usecols=["ACCOUNT_NUM", "YR_BUILT", "TOT_LIVING_AREA_SF"]).drop_duplicates("ACCOUNT_NUM").set_index("ACCOUNT_NUM")
     res = pd.concat([res, res2[~res2.index.isin(res.index)]])
-    hs = pd.read_csv(DATA / "DCAD2026_CURRENT/APPLIED_STD_EXEMPT.CSV", dtype=str, keep_default_na=False,
+    hs = pd.read_csv(open_source("DCAD2026_CURRENT/APPLIED_STD_EXEMPT.CSV"), dtype=str, keep_default_na=False,
                      usecols=["ACCOUNT_NUM", "HOMESTEAD_EFF_DT"])
     hs = set(hs.loc[hs.HOMESTEAD_EFF_DT.str.strip().ne(""), "ACCOUNT_NUM"])
     reps = pd.read_csv(REPS, dtype=str, keep_default_na=False).drop_duplicates("rep_id").set_index("rep_id").name
