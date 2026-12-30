@@ -34,7 +34,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
-from layouts import comp_grids, market_analysis, quick_ref, true_automation, true_prodigy
+from layouts import comp_grids, market_analysis, quick_ref, sales_summary, true_automation, true_prodigy
 from shared import ocr
 from shared.progress import Progress
 
@@ -51,10 +51,19 @@ COUNTIES = {
     "Hays": (quick_ref, ("hays central appraisal", "hays - tx")),
     "Bexar": (true_automation, ("bexar central appraisal district",)),
     "Collin": (comp_grids, ("collin central appraisal district", "collincad.org")),
+    "Dallas": (sales_summary, ("dallas central appraisal", "dallascad")),
     "El Paso": (market_analysis, ("el paso central appraisal district",)),
 }
 
 NOT_EVIDENCE = "not_cad"  # a folder with this in its name, inside a zip, holds our own packets: skipped
+
+# Dallas also exports each report of a packet on its own: X_Equity.pdf repeats a page of X.pdf
+REPEATS = re.compile(r"(.+?)(_Equity|_Sales Adjustments|_Sales Summary)?(_v2)?")
+
+
+def is_repeat(stem, stems):
+    packet, report, version = REPEATS.fullmatch(stem).groups()
+    return bool(report and packet in stems or version and packet + (report or "") in stems)
 
 
 def find_county(path, reader):
@@ -128,8 +137,10 @@ def find_inputs(source):
                 yield from find_inputs(path)
     elif source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source) as z:
-            for member in z.namelist():
-                if member.lower().endswith(".pdf") and NOT_EVIDENCE not in member:
+            members = [m for m in z.namelist() if m.lower().endswith(".pdf") and NOT_EVIDENCE not in m]
+            stems = {Path(m).stem for m in members}
+            for member in members:
+                if not is_repeat(Path(member).stem, stems):
                     yield Path(member).stem, str(source), member
     else:
         yield source.stem, str(source), None
