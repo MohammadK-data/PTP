@@ -3,6 +3,8 @@
 
 # Raw and output data files (too large for GitHub; keep locally only)
 **/Data/
+/CAD Agent Portal/evidence/
+/CAD Agent Portal/evidence_json/
 **/output/
 **/CASES/
 

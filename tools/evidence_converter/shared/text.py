@@ -1,0 +1,36 @@
+"""Turning printed text into values, and reading words with their position on the page."""
+import re
+
+
+def number(text):
+    """'$-37,083' -> -37083, '1,765' -> 1765; anything else stays a string."""
+    if re.fullmatch(r"\$-?\d{1,3}(\.\d{3})+", text):  # OCR read a thousands comma as a dot
+        text = text.replace(".", ",")
+    t = text.replace("$", "").replace(",", "").strip()
+    if re.fullmatch(r"-?\d+", t):
+        return int(t)
+    if re.fullmatch(r"-?\d*\.\d+", t):
+        return float(t)
+    return text
+
+
+def numbers(*values):
+    return all(isinstance(v, (int, float)) for v in values)
+
+
+def snake(label):
+    """'% Good Adjustment' -> 'pct_good_adjustment'."""
+    label = label.replace("%", "pct ").replace("&", "and").replace("#", "number ")
+    return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+
+
+def page_items(page):
+    """(plain text, [(x, y, text)]) with x, y in points, y increasing upwards."""
+    items = []
+
+    def visit(text, cm, tm, font, size):
+        if text.strip():
+            items.append((tm[4] * cm[0] + tm[5] * cm[2] + cm[4],
+                          tm[4] * cm[1] + tm[5] * cm[3] + cm[5], " ".join(text.split())))
+
+    return page.extract_text(visitor_text=visit) or "", items

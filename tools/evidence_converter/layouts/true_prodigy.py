@@ -1,46 +1,21 @@
-# /// script
-# requires-python = ">=3.9"
-# dependencies = ["pypdf>=5"]
-# ///
-"""Convert Tarrant (TAD), Denton (DCAD) and Montgomery (MCAD) evidence packet PDFs into JSON.
+"""True Prodigy packets: Tarrant, Denton, Montgomery.
 
-    uv run evidence_pdf_to_json.py <zip | folder | file.pdf> [-o OUT] [--limit N] [--force]
-
-Output (default: an "extracted" folder next to the input):
-    OUT/json/<name>.json   one file per packet: parsed fields, comp grids, full page text
-    OUT/index.csv          one row per packet
-
-Some packets draw their comp tables as shapes with no text layer. Those pages are
-read with OCR (ocr_pages.swift, macOS only). Every comp is checked: base value plus
-adjustments must equal the printed indicated value. Failures are listed under
-"checks" in the JSON and counted in index.csv.
+"Subject | Comp 1 | ... | Comp 5" tables. Some packets draw them as shapes with no text
+layer; those pages are read with OCR, and any comp that does not add up is read again at
+other sizes.
 """
-import argparse
-import csv
-import io
 import json
-import os
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
-import zipfile
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from pathlib import Path
 
-from pypdf import PdfReader
+from shared.ocr import SCALES
+from shared.packet import as_comparison, empty_fields
+from shared.text import number, snake
 
-HERE = Path(__file__).resolve().parent
-LOOKALIKES = str.maketrans("\u0410\u0412\u0421\u0415\u041d\u041a\u041c\u041e\u0420\u0422\u0425\u0417\u0430\u0441\u0435\u043e\u0440\u0445",
-                           "ABCEHKMOPTX3aceopx")
 ID_ROWS = {"prop_id", "school_dist", "market_area", "abs_subdv", "state_code"}
 
 # A "line" is a list of (x, word). "tol" is how far left of a column header a word
 # may start and still belong to that column, in the same units as x.
 TEXT_TOL, OCR_TOL = 2.0, 0.008
-OCR_SCALES = (4, 3, 5, 2.5, 3.5)  # render sizes, tried in this order
 
 
 def text_lines(layout_text):
@@ -56,31 +31,14 @@ def ocr_lines(words):
     rows = []
     for x, y, word in sorted(words, key=lambda w: w[1]):
         if rows and y - rows[-1][0] < 0.005:
-            rows[-1][1].append((x, word.translate(LOOKALIKES)))
+            rows[-1][1].append((x, word))
         else:
-            rows.append((y, [(x, word.translate(LOOKALIKES))]))
+            rows.append((y, [(x, word)]))
     return [sorted(row) for _, row in rows]
 
 
 def joined(line):
     return " ".join(w for _, w in line)
-
-
-def number(text):
-    """'$-37,083' -> -37083, '1,765' -> 1765; anything else stays a string."""
-    if re.fullmatch(r"\$-?\d{1,3}(\.\d{3})+", text):  # OCR read a thousands comma as a dot
-        text = text.replace(".", ",")
-    t = text.replace("$", "").replace(",", "").strip()
-    if re.fullmatch(r"-?\d+", t):
-        return int(t)
-    if re.fullmatch(r"-?\d*\.\d+", t):
-        return float(t)
-    return text
-
-
-def snake(label):
-    label = label.replace("%", "pct ").replace("&", "and")
-    return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
 
 
 def parse_grid(lines, tol, carried=None):
@@ -108,7 +66,7 @@ def parse_grid(lines, tol, carried=None):
             names.append("comp_" + re.sub(r"\D", "", line[i + 1][1]))
             xs.append(x)
 
-    rows, pending, summary_at = [], [], None  # rows: [label, {column: [words]}]
+    rows, summary_at = [], None  # rows: [label, {column: [words]}]
     for n in range(start + 1, len(lines)):
         if joined(lines[n]).startswith("Summary of"):
             summary_at = n
@@ -328,13 +286,6 @@ def parse_fields(doc, pages):
     subject = flat.get("subject", "")
     card = "\n".join(text.get("field_card", []))
     front = "\n".join(text.get("cover", []))
-    # The district's own name, not the bare county: "TARRANT" is also a street name.
-    everything = re.sub(r"\s+", " ", " ".join(p["text"] for p in pages)).lower()
-    doc["county"] = next((county for county, names in (
-        ("Denton", ("denton central appraisal district", "dentoncad")),
-        ("Tarrant", ("tarrant appraisal district", "tarrant county appraisal district", "tad.org")),
-        ("Montgomery", ("montgomery central appraisal district", "montgomery county appraisal", "mcad-tx.org")),
-    ) if any(n in everything for n in names)), None)
     doc["submission_date"] = (first(r"DATE OF SUBMISSION:\s*([\d/-]+)", cover)
                               or first(r"Date:\s*([A-Z][a-z]+ \d{1,2}, \d{4})", cover))
     doc["property_id"] = (first(r"CAD PARCEL ID#:\s*(\d+)", cover)
@@ -394,27 +345,7 @@ def parse_fields(doc, pages):
     doc["land_sales"] = sales
 
 
-def run_ocr(data, page_numbers, ocr_bin, scale):
-    with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
-        tmp.write(data)
-        tmp.flush()
-        out = subprocess.run([ocr_bin, tmp.name, str(scale), *map(str, page_numbers)],
-                             capture_output=True, check=True, timeout=600)
-    return {int(k): v for k, v in json.loads(out.stdout).items()}
-
-
-def read_source(container, member):
-    if member is None:
-        return Path(container).read_bytes()
-    with zipfile.ZipFile(container) as z:
-        return z.read(member)
-
-
-def convert(job):
-    name, container, member, out, ocr_bin = job
-    data = read_source(container, member)
-    reader = PdfReader(io.BytesIO(data))
-
+def parse(reader, ocr=None):
     pages, blank = [], []
     for i, page in enumerate(reader.pages, 1):
         text = page.extract_text(extraction_mode="layout") or ""
@@ -422,28 +353,25 @@ def convert(job):
             blank.append(i)
         pages.append({"page": i, "source": "text", "text": text.rstrip(), "lines": text_lines(text), "tol": TEXT_TOL})
 
-    member_path = member or str(container)
-    doc = {"file": name, "page_count": len(pages),
-           "category": "commercial_letter" if "commercial_letters" in member_path else "evidence",
-           "ocr_pages": blank if ocr_bin else []}
-    ocr = bool(blank and ocr_bin)
+    doc = empty_fields()
+    use_ocr = bool(blank and ocr)
 
     def read(scale):
-        if ocr:
-            for i, words in run_ocr(data, blank, ocr_bin, scale).items():
+        if use_ocr:
+            for i, words in ocr(blank, scale).items():
                 lines = ocr_lines(words)
                 pages[i - 1].update(source="ocr", text="\n".join(map(joined, lines)), lines=lines, tol=OCR_TOL)
         return read_grids(pages)
 
-    grids = read(OCR_SCALES[0])
-    problems = check_grids(grids, ocr)
+    grids = read(SCALES[0])
+    problems = check_grids(grids, use_ocr)
     # Comps that do not add up on an OCR page are read again at other sizes. A new
     # reading replaces the old one only if it is for the same property and adds up.
-    for scale in OCR_SCALES[1:]:
-        if not (ocr and problems):
+    for scale in SCALES[1:]:
+        if not (use_ocr and problems):
             break
         again = read(scale)
-        still_wrong = check_grids(again, ocr)
+        still_wrong = check_grids(again, use_ocr)
         for kind, column in list(problems):
             new = again[kind][0].get(column)
             old_id = grids[kind][0][column].get("prop_id")
@@ -459,14 +387,12 @@ def convert(job):
         p.pop("lines")
         p.pop("tol")
     checks = [message for _, message in problems.values()]
-    if blank and not ocr_bin:
+    if blank and not ocr:
         checks.append(f"pages {blank} have no text and OCR is not available")
 
     parse_fields(doc, pages)
     for kind, (columns, summary) in grids.items():
-        comps = [{"comp": int(k.split("_")[1]), **v} for k, v in columns.items() if k != "subject"]
-        doc[kind + "_comparison"] = ({"subject": columns.get("subject"), "comps": comps, "summary": summary}
-                                     if comps else None)
+        doc[kind + "_comparison"] = as_comparison(columns, summary)
     facts = {}
     for kind in ("equity", "sales"):
         facts.update(grids[kind][0].get("subject", {}))
@@ -477,115 +403,4 @@ def convert(job):
         subject[key] = subject[key] or (value["value"] if isinstance(value, dict) else value) or None
     doc["checks"] = checks
     doc["pages"] = pages
-
-    out = Path(out)
-    (out / "json" / f"{name}.json").write_text(json.dumps(doc, indent=1, ensure_ascii=False))
-    return index_row(doc)
-
-
-def index_row(doc):
-    def median(kind):
-        c = doc[kind + "_comparison"]
-        return c["summary"].get("median", {}).get("value") if c else None
-
-    return {"county": doc.get("county"), "file": doc["file"], "category": doc["category"], "property_id": doc["property_id"],
-            "owner": doc["owner"], "situs": doc["subject"]["situs"], "submission_date": doc["submission_date"],
-            "market_value_2026": doc["values"].get("market_value", {}).get("2026"),
-            "sales_comps": len(doc["sales_comparison"]["comps"]) if doc["sales_comparison"] else 0,
-            "sales_median_value": median("sales"),
-            "equity_comps": len(doc["equity_comparison"]["comps"]) if doc["equity_comparison"] else 0,
-            "equity_median_value": median("equity"),
-            "pages": doc["page_count"], "ocr_pages": len(doc["ocr_pages"]), "check_failures": len(doc["checks"])}
-
-
-def find_inputs(source):
-    """Yield (output name, container path, zip member or None)."""
-    if source.suffix.lower() == ".zip":
-        with zipfile.ZipFile(source) as z:
-            for member in z.namelist():
-                if member.lower().endswith(".pdf"):
-                    yield Path(member).stem, str(source), member
-    elif source.is_dir():
-        for path in sorted(source.rglob("*.pdf")):
-            yield path.stem, str(path), None
-    else:
-        yield source.stem, str(source), None
-
-
-def build_ocr(out):
-    if sys.platform != "darwin" or not shutil.which("swiftc"):
-        print("warning: swiftc not found, pages without a text layer will be skipped", file=sys.stderr)
-        return None
-    binary, source = out / ".ocr_pages", HERE / "ocr_pages.swift"
-    if not binary.exists() or binary.stat().st_mtime < source.stat().st_mtime:
-        subprocess.run(["swiftc", "-O", str(source), "-o", str(binary)], check=True)
-    return str(binary.resolve())
-
-
-def show_progress(count, total, failed, seconds):
-    """A bar that redraws in place; in a log file, one line every 100 files."""
-    live = sys.stdout.isatty()
-    if not live and count % 100 and count != total:
-        return
-    filled = 30 * count // total
-    left = int(seconds / count * (total - count))
-    line = (f"[{'#' * filled}{'-' * (30 - filled)}] {count}/{total} ({100 * count // total}%)"
-            f"  {total - count} left  {int(seconds) // 60}m{int(seconds) % 60:02d}s elapsed"
-            f"  ~{left // 60}m{left % 60:02d}s to go" + (f"  {failed} failed" if failed else ""))
-    print(f"\r{line}\033[K" if live else line, end="\n" if not live or count == total else "", flush=True)
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", type=Path, help="zip of PDFs, folder of PDFs, or one PDF")
-    ap.add_argument("-o", "--out", type=Path, help="output folder")
-    ap.add_argument("--limit", type=int, help="only the first N files (for trying it out)")
-    ap.add_argument("--only", nargs="+", help="only these file names, without .pdf")
-    ap.add_argument("--force", action="store_true", help="redo files that already have JSON")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
-    args = ap.parse_args()
-
-    out = args.out or args.source.parent / "extracted"
-    (out / "json").mkdir(parents=True, exist_ok=True)
-
-    inputs = list(find_inputs(args.source))
-    names = [n for n, _, _ in inputs]
-    if len(names) != len(set(names)):
-        sys.exit("two PDFs share a file name; convert those folders separately")
-    if args.only:
-        inputs = [i for i in inputs if i[0] in args.only]
-    inputs = inputs[:args.limit]
-    ocr_bin = build_ocr(out)
-
-    def done(name):
-        return (out / "json" / f"{name}.json").exists()
-
-    jobs = [(n, c, m, str(out), ocr_bin) for n, c, m in inputs if args.force or not done(n)]
-    print(f"{len(inputs)} PDFs, {len(inputs) - len(jobs)} already done, converting {len(jobs)}")
-
-    failed, started = [], time.monotonic()
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(convert, job): job[0] for job in jobs}
-        for count, future in enumerate(as_completed(futures), 1):
-            try:
-                future.result()
-            except Exception as e:  # one bad PDF must not stop the batch
-                failed.append(f"{futures[future]}: {e!r}")
-            show_progress(count, len(jobs), len(failed), time.monotonic() - started)
-
-    # The index covers everything in OUT, including files from earlier runs.
-    rows = [index_row(json.loads(p.read_text())) for p in sorted((out / "json").glob("*.json"))]
-    if rows:
-        with (out / "index.csv").open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-            writer.writeheader()
-            writer.writerows(rows)
-    flagged = sum(1 for r in rows if r["check_failures"])
-    print(f"done: {len(rows)} in {out}/index.csv, {flagged} with checks to review, {len(failed)} failed")
-    for line in failed:
-        print("  FAILED", line)
-    sys.exit(1 if failed else 0)
-
-
-if __name__ == "__main__":
-    main()
+    return doc
