@@ -34,7 +34,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
-from layouts import comp_grids, market_analysis, quick_ref, sales_summary, true_automation, true_prodigy
+from layouts import appraisal_evidence, comp_grids, market_analysis, quick_ref, sales_summary, true_automation, true_prodigy
 from shared import ocr
 from shared.progress import Progress
 
@@ -52,12 +52,14 @@ COUNTIES = {
     "Bexar": (true_automation, ("bexar central appraisal district",)),
     "Collin": (comp_grids, ("collin central appraisal district", "collincad.org")),
     "Dallas": (sales_summary, ("dallas central appraisal", "dallascad")),
+    "Harris": (appraisal_evidence, ("harris central appraisal district", "hcad.org")),
     "El Paso": (market_analysis, ("el paso central appraisal district",)),
 }
 
 NOT_EVIDENCE = "not_cad"  # a folder with this in its name, inside a zip, holds our own packets: skipped
 
-# Dallas also exports each report of a packet on its own: X_Equity.pdf repeats a page of X.pdf
+# Dallas also exports each report of a packet on its own: X_Equity.pdf repeats a page of X.pdf, and
+# X_v2.pdf is the same again. Elsewhere a _v2 can be the better copy, so it is kept.
 REPEATS = re.compile(r"(.+?)(_Equity|_Sales Adjustments|_Sales Summary)?(_v2)?")
 
 
@@ -139,8 +141,9 @@ def find_inputs(source):
         with zipfile.ZipFile(source) as z:
             members = [m for m in z.namelist() if m.lower().endswith(".pdf") and NOT_EVIDENCE not in m]
             stems = {Path(m).stem for m in members}
+            single_reports = any(REPEATS.fullmatch(stem)[2] for stem in stems)
             for member in members:
-                if not is_repeat(Path(member).stem, stems):
+                if not (single_reports and is_repeat(Path(member).stem, stems)):
                     yield Path(member).stem, str(source), member
     else:
         yield source.stem, str(source), None

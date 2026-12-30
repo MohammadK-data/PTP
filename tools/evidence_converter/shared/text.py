@@ -36,7 +36,7 @@ def page_items(page):
     return page.extract_text(visitor_text=visit) or "", items
 
 
-def drawn_items(page):
+def drawn_items(page, keep_spaces=False):
     """Like page_items, but one item for each piece of text the page draws: page_items joins
     neighbouring cells when they are drawn in one go."""
     items = []
@@ -47,7 +47,7 @@ def drawn_items(page):
             text = "".join(p if isinstance(p, str) else p.decode("latin-1") if isinstance(p, bytes) else "" for p in parts)
             if text.strip():
                 items.append((tm[4] * cm[0] + tm[5] * cm[2] + cm[4],
-                              tm[4] * cm[1] + tm[5] * cm[3] + cm[5], " ".join(text.split())))
+                              tm[4] * cm[1] + tm[5] * cm[3] + cm[5], text if keep_spaces else " ".join(text.split())))
 
     page.extract_text(visitor_operand_before=visit)
     return items
