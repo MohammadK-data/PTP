@@ -44,6 +44,7 @@ COUNTIES = {
     "Tarrant": (true_prodigy, ("tarrant appraisal district", "tarrant county appraisal district", "tad.org")),
     "Denton": (true_prodigy, ("denton central appraisal district", "dentoncad")),
     "Montgomery": (true_prodigy, ("montgomery central appraisal district", "montgomery county appraisal", "mcad-tx.org")),
+    "Rockwall": (true_prodigy, ("rockwall central appraisal", "rockwallcad")),
     "Fort Bend": (quick_ref, ("fort bend central", "ft bend", "ftbend")),
     "Williamson": (quick_ref, ("williamson central appraisal", "williamson - tx")),
     "Hays": (quick_ref, ("hays central appraisal", "hays - tx")),
@@ -95,6 +96,10 @@ def index_row(doc):
         c = doc[kind + "_comparison"]
         return c["summary"].get("median", {}).get("value") if c else None
 
+    def sales_indicated():  # Rockwall concludes with a weighted mean instead
+        summary = (doc["sales_comparison"] or {}).get("summary", {})
+        return summary.get("indicated_value", summary.get("weighted_mean", {}).get("value"))
+
     def per_sqft(kind):  # Bexar prints its medians per square foot
         c = doc[kind + "_comparison"]
         return c["summary"].get("median_value_per_sqft") if c else None
@@ -104,7 +109,7 @@ def index_row(doc):
             "market_value_2026": doc["values"].get("market_value", {}).get("2026"),
             "sales_comps": len(doc["sales_comparison"]["comps"]) if doc["sales_comparison"] else 0,
             "sales_median_value": median("sales"),
-            "sales_indicated_value": (doc["sales_comparison"] or {}).get("summary", {}).get("indicated_value"),
+            "sales_indicated_value": sales_indicated(),
             "equity_comps": len(doc["equity_comparison"]["comps"]) if doc["equity_comparison"] else 0,
             "equity_median_value": median("equity"),
             "sales_median_per_sqft": per_sqft("sales"), "equity_median_per_sqft": per_sqft("equity"),

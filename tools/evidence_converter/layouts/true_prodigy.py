@@ -1,4 +1,4 @@
-"""True Prodigy packets: Tarrant, Denton, Montgomery.
+"""True Prodigy packets: Tarrant, Denton, Montgomery, Rockwall.
 
 "Subject | Comp 1 | ... | Comp 5" tables. Some packets draw them as shapes with no text
 layer; those pages are read with OCR, and any comp that does not add up is read again at
@@ -106,6 +106,7 @@ def parse_grid(lines, tol, carried=None):
         if not current:
             continue
         for name, words in cells.items():
+            words = [part for w in words for part in re.split(r"(?<=\d)(?=\$-?\d)", w)]  # "$1,815,000$-1,315,000"
             if current == "market_area":  # e.g. 4T0O3F: the middle three are digits
                 words = [re.sub(r"(?<=^\d[A-Z])[0-9O]{3}(?=[A-Z]$)", lambda m: m[0].replace("O", "0"), w)
                          for w in words]
@@ -127,17 +128,24 @@ def parse_grid(lines, tol, carried=None):
             if address[name]:
                 columns[name]["situs_address"] = " ".join(address[name])
 
-    summary = {}
-    if summary_at is not None:
-        header = " ".join(joined(l) for l in lines[summary_at + 1:summary_at + 3])
-        keys = ["value", "value_per_sqft", "sqft", "lot_sqft"]
-        if "Value / Sqft" not in header:
-            keys.remove("value_per_sqft")
-        for l in lines[summary_at + 1:]:
-            words = [w for _, w in l]
-            if words[0] in ("Average", "Median") and len(words) - 1 == len(keys):
-                summary[words[0].lower()] = dict(zip(keys, map(number, words[1:])))
+    summary = parse_summary(lines[summary_at:]) if summary_at is not None else {}
     return columns, summary, (names, xs)
+
+
+def parse_summary(lines):
+    """The table under "Summary of ... Indicated Values"; lines[0] is that heading."""
+    summary = {}
+    header = " ".join(joined(l) for l in lines[1:3])
+    keys = ["value", "value_per_sqft", "sqft", "lot_sqft"]
+    if "Value / Sqft" not in header:
+        keys.remove("value_per_sqft")
+    for l in lines[1:]:
+        words = [w for _, w in l]
+        if words[0] in ("Average", "Median") and len(words) - 1 == len(keys):
+            summary[words[0].lower()] = dict(zip(keys, map(number, words[1:])))
+        elif words[:2] == ["Weighted", "Mean"]:  # Rockwall's conclusion for sales
+            summary["weighted_mean"] = dict(zip(("value", "value_per_sqft"), map(number, words[2:])))
+    return summary
 
 
 def check_comps(kind, columns):
@@ -192,6 +200,12 @@ def read_grids(pages):
             for column, values in columns.items():
                 grids[kind][0].setdefault(column, {}).update(values)
             grids[kind][1].update(summary)
+            continue
+        for n, line in enumerate(p["lines"]):  # the summary can fall on a page of its own
+            if joined(line).startswith("Summary of"):
+                kind = "equity" if "Equity" in joined(line) else "sales"
+                p["type"] = kind + "_grid"
+                grids[kind][1].update(parse_summary(p["lines"][n:]))
     return grids
 
 
@@ -276,6 +290,29 @@ def first(pattern, text):
     return m.group(1).strip() if m else None
 
 
+def owner_name(card, property_id):
+    """The owner is printed beside the property ID and can wrap over the lines below, in the
+    same column, until the mailing address starts."""
+    lines = [[(m.start(), m.group()) for m in re.finditer(r"\S+(?: \S+)*", line)] for line in card.splitlines()]
+    for n, cells in enumerate(lines):
+        texts = [text for _, text in cells]
+        if len(texts) < 3 or texts[0] != property_id:
+            continue
+        if len(texts) > 3 and (texts[3].isdigit() or texts[2] == "Unknown"):
+            x, owner = cells[2]
+        elif texts[2].isdigit():  # some cards print no address beside the property ID
+            x, owner = cells[1]
+        else:
+            continue
+        for below in lines[n + 1:n + 4]:
+            more = next((text for at, text in below if abs(at - x) <= 1), None)
+            if not more or re.match(r"\d|P\.? ?O\.? BOX|C/O|ATTN|%", more):
+                break
+            owner += " " + more
+        return owner
+    return None
+
+
 def parse_fields(doc, pages):
     text = {}
     for p in pages:
@@ -319,19 +356,7 @@ def parse_fields(doc, pages):
     doc["agent"] = first(r"AGENT:[ \t]*(\d+ \| .+?)(?:\s{2,}|$)", card)
     appeal = re.search(r"^\s*(20\d\d)\s+(\d{5,})\s+\S+\s+\S+\s+.*$", card, re.M)
     doc["appeal"] = {"year": int(appeal[1]), "id": appeal[2]} if appeal else None
-    doc["owner"] = None
-    card_lines = [re.split(r"\s{2,}", l.strip()) for l in card.splitlines()]
-    for cells, below in zip(card_lines, card_lines[1:] + [[]]):
-        if len(cells) > 3 and cells[0] == doc["property_id"] and (cells[3].isdigit() or cells[2] == "Unknown"):
-            doc["owner"] = cells[2]
-            share = [i for i, c in enumerate(below) if re.fullmatch(r"\d+\.\d{5}", c)]
-            if doc["owner"].endswith("&") and share and share[0] > 0:  # the name wraps onto a second line
-                doc["owner"] += " " + below[share[0] - 1]
-            break
-        # some cards print no address beside the property ID
-        if len(cells) > 2 and cells[0] == doc["property_id"] and cells[2].isdigit():
-            doc["owner"] = cells[1]
-            break
+    doc["owner"] = owner_name(card, doc["property_id"])
 
     sales = []
     for m in re.finditer(
