@@ -34,3 +34,14 @@ def page_items(page):
                           tm[4] * cm[1] + tm[5] * cm[3] + cm[5], " ".join(text.split())))
 
     return page.extract_text(visitor_text=visit) or "", items
+
+
+def lines_of(items):
+    """[(y, [(x, text)])] from the top of the page down."""
+    lines = []
+    for x, y, text in sorted(items, key=lambda i: -i[1]):
+        if lines and lines[-1][0] - y < 2.5:
+            lines[-1][1].append((x, text))
+        else:
+            lines.append((y, [(x, text)]))
+    return [(y, sorted(cells)) for y, cells in lines]

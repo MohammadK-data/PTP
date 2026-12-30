@@ -1,4 +1,4 @@
-"""Quick Ref packets: Fort Bend, Williamson (named after the "Quick Ref ID" on every sheet).
+"""Quick Ref packets: Fort Bend, Williamson, Hays (named after the "Quick Ref ID" on every sheet).
 
 A property card, then ruled grids: "Comparable Sales Report" and "Uniform and Equal
 Comparables Report". OCR is only needed for a few pages with unreadable fonts.
@@ -6,13 +6,16 @@ Comparables Report". OCR is only needed for a few pages with unreadable fonts.
 import re
 
 from shared.packet import add_page, as_comparison, empty_fields
-from shared.text import number, numbers, page_items, snake
+from shared.text import lines_of, number, numbers, page_items, snake
 
 ID_LABELS = ("Quick Ref ID", "Quick Ref", "QuickRefID", "QuickRef")  # last one: per-sqft sales sheet
 ALIASES = {"address": "situs_address", "saledate": "sale_date", "saleprice": "sale_price",
            "saletype": "sale_type", "landvalue": "land_value", "property": "property_number"}
 TOTAL_ROWS = ("adjusted_sale_price_comps", "adj_sale_price", "adjusted_sale_price", "adj_value",
-              "indicated_market_value")  # the last is the commercial equity grid
+              "adj_market_value", "indicated_market_value")  # Hays equity; commercial equity grid
+# Hays prints these without an "Adjustments" heading, and with names the general rule would miss
+ADJUSTMENT_ROWS = {"ma_sf_value_adj", "non_ma_sf_value_adj", "ma_value_adj", "non_ma_value_adj",
+                   "land_value_adj", "land_value_adjustment", "land_adjustment"}
 SUMMARY_ROWS = {"median_value": "median", "median_adjusted_value": "median",
                 "weighted_sales_value": "weighted_value", "indicated_value": "indicated_value",
                 "subject_market_value": "indicated_value", "median_adj_ma_price_per_sqft": "median_price_per_sqft"}
@@ -31,20 +34,11 @@ def upright(items):
     return items
 
 
-def lines_of(items):
-    """[(y, [(x, text)])] from the top of the page down."""
-    lines = []
-    for x, y, text in sorted(items, key=lambda i: -i[1]):
-        if lines and lines[-1][0] - y < 2.5:
-            lines[-1][1].append((x, text))
-        else:
-            lines.append((y, [(x, text)]))
-    return [(y, sorted(cells)) for y, cells in lines]
-
-
 def parse_grid(items):
     """Columns of one grid page: {"subject" | "comp_N": {...}}, plus the summary. None if no grid."""
     lines = lines_of(items)
+    lines = [line for line, (_, below) in zip(lines, lines[1:] + [(0, [(0, "")])])
+             if not (below[0][1].startswith("Printed on") and len(line[1]) == 1 and line[1][0][1].isdigit())]  # page number
     heading = header_x = start = None
     for i, (_, cells) in enumerate(lines):
         texts = [t for _, t in cells]
@@ -110,7 +104,8 @@ def parse_grid(items):
             text = " ".join(parts).replace("- ", "-") if key == "property_number" else " ".join(parts)
             value = text if key in TEXT_ROWS or key == "situs_address" else number(text)
             # "Land Adj" style rows have no "Adjustments" heading above them
-            if name != "subject" and not total and (adjusting or re.search(r"(?<!value)_adj$", key)):
+            if name != "subject" and not total and (adjusting or key in ADJUSTMENT_ROWS
+                                                     or re.search(r"(?<!value)_adj$", key)):
                 columns[name].setdefault("adjustments", {})[key] = value
             else:
                 columns[name][key] = value
@@ -142,7 +137,7 @@ def check(kind, comps, subject):
                 problems.append(f"{label}: per sqft rows do not add up {rows} x {size}")
             continue
         sales = kind == "sales"
-        base = comp.get("time_adjusted_sale_price", comp.get("sale_price")) if sales else comp.get("total_appr_value")
+        base = comp.get("time_adjusted_sale_price", comp.get("sale_price")) if sales else comp.get("total_appr_value", comp.get("market_value"))
         total = comp.get("ind_value")
         if not adjustments or not numbers(base, total, *adjustments.values()):
             problems.append(f"{label}: could not check (base={base}, ind={total})")
@@ -209,7 +204,20 @@ def page_type(text):
         return "field_card"
     if "ARB Information Packet" in text or "Property Tax Protest" in text:
         return "cover"
+    if "PRICE PER AC" in text and "SaleDate" in text:
+        return "land_sales"
     return "other"
+
+
+def land_sales(text):
+    """Hays's sheet for vacant land: one sale per property, price per acre in the last column."""
+    sales, _, subject = text.partition("SUBJECT")
+    ids = re.findall(r"^R\d+", sales, re.M)
+    rows = re.findall(r"(\d\d-[A-Z][a-z]{2}-\d\d)\s+\$([\d,.]+)\s+\$([\d,.]+)\s+\$([\d,.]+)\s+([\d.]+)\s+\$([\d,.]+)", sales)
+    found = re.search(r"^R\d+", subject, re.M)
+    keys = ("sale_price", "improvement_value", "land_value", "acres", "price_per_acre")
+    return found and found[0], [{"prop_id": prop_id, "sale_date": date, **dict(zip(keys, map(number, values)))}
+                                for prop_id, (date, *values) in zip(ids, rows)] if len(ids) == len(rows) else []
 
 
 def card_fields(doc, items):
@@ -335,6 +343,17 @@ def parse(reader, ocr=None):
         m = re.search(r"\b([RMP]\d{4,})\b", cover)
         doc["property_id"] = facts.get("prop_id") or (m[1] if m else None)
 
+    if not card:  # Hays packets are mostly just the comp sheets
+        subject["situs"] = facts.get("situs_address")
+        year = re.search(r"Year:\s+(20\d\d)", everything)
+        if year and isinstance(facts.get("market_value"), int):
+            doc["values"] = {"market_value": {year[1]: facts["market_value"]}}
+    for p in pages:
+        if p["type"] == "land_sales":
+            prop_id, doc["land_sales"] = land_sales(p["text"])
+            doc["property_id"] = doc["property_id"] or prop_id
+            if not doc["land_sales"]:
+                checks.append(f"page {p['page']}: land sales could not be read")
     doc["checks"] = checks
     doc["pages"] = pages
     return doc

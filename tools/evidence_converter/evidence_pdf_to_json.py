@@ -34,7 +34,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
-from layouts import quick_ref, true_automation, true_prodigy
+from layouts import market_analysis, quick_ref, true_automation, true_prodigy
 from shared import ocr
 from shared.progress import Progress
 
@@ -46,7 +46,9 @@ COUNTIES = {
     "Montgomery": (true_prodigy, ("montgomery central appraisal district", "montgomery county appraisal", "mcad-tx.org")),
     "Fort Bend": (quick_ref, ("fort bend central", "ft bend", "ftbend")),
     "Williamson": (quick_ref, ("williamson central appraisal", "williamson - tx")),
+    "Hays": (quick_ref, ("hays central appraisal", "hays - tx")),
     "Bexar": (true_automation, ("bexar central appraisal district",)),
+    "El Paso": (market_analysis, ("el paso central appraisal district",)),
 }
 
 
@@ -110,15 +112,16 @@ def index_row(doc):
 
 
 def find_inputs(source):
-    """Yield (output name, container path, zip member or None)."""
-    if source.suffix.lower() == ".zip":
+    """Yield (output name, container path, zip member or None). A folder can hold PDFs and zips."""
+    if source.is_dir():
+        for path in sorted(source.rglob("*")):
+            if path.suffix.lower() in (".pdf", ".zip"):
+                yield from find_inputs(path)
+    elif source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source) as z:
             for member in z.namelist():
                 if member.lower().endswith(".pdf"):
                     yield Path(member).stem, str(source), member
-    elif source.is_dir():
-        for path in sorted(source.rglob("*.pdf")):
-            yield path.stem, str(path), None
     else:
         yield source.stem, str(source), None
 
@@ -132,7 +135,7 @@ def default_out(source):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", type=Path, help="zip of PDFs, folder of PDFs, or one PDF")
+    ap.add_argument("source", type=Path, help="a zip of PDFs, a folder of zips or PDFs, or one PDF")
     ap.add_argument("-o", "--out", type=Path, help="output folder")
     ap.add_argument("--limit", type=int, help="only the first N files (for trying it out)")
     ap.add_argument("--only", nargs="+", help="only these file names, without .pdf")
@@ -147,6 +150,8 @@ def main():
     names = [n for n, _, _ in inputs]
     if len(names) != len(set(names)):
         sys.exit("two PDFs share a file name; convert those folders separately")
+    if not inputs:
+        sys.exit(f"no PDFs found in {args.source}")
     if args.only:
         inputs = [i for i in inputs if i[0] in args.only]
     inputs = inputs[:args.limit]
