@@ -1,15 +1,17 @@
-"""True Prodigy packets: Tarrant, Denton, Montgomery, Rockwall.
+"""True Prodigy packets: Tarrant, Denton, Montgomery, Rockwall, Travis.
 
 "Subject | Comp 1 | ... | Comp 5" tables. Some packets draw them as shapes with no text
 layer; those pages are read with OCR, and any comp that does not add up is read again at
-other sizes.
+other sizes. Travis adds the sales of the market area with their ratio statistics
+(sales_list and sales_ratio_statistics).
 """
 import json
 import re
+import statistics
 
 from shared.ocr import SCALES
 from shared.packet import as_comparison, empty_fields
-from shared.text import number, snake
+from shared.text import number, numbers, page_items, snake
 
 ID_ROWS = {"prop_id", "school_dist", "market_area", "abs_subdv", "state_code"}
 
@@ -41,6 +43,23 @@ def joined(line):
     return " ".join(w for _, w in line)
 
 
+def exact_addresses(page):
+    """{column: address} by position on the page. An address as wide as its column touches the
+    next one, and the lines of plain text can no longer tell the two apart."""
+    _, items = page_items(page)
+    label = next(((x, y) for x, y, text in items if text == "Situs Address"), None)
+    heads = sorted((x, "subject" if text == "Subject" else "comp_" + text.split()[1])
+                   for x, _, text in items if re.fullmatch(r"Subject|Comp \d+", text))
+    if not label or not heads:
+        return {}
+    found = {name: [] for _, name in heads}
+    for x, y, text in sorted(items, key=lambda i: (-round(i[1]), i[0])):
+        column = [name for at, name in heads if at <= x + 2]
+        if column and abs(y - label[1]) < 12:  # rows are 20 apart
+            found[column[-1]].append(text)
+    return {name: " ".join(texts) for name, texts in found.items()}
+
+
 def parse_grid(lines, tol, carried=None):
     """Parse a 'Subject | Comp 1 | ... | Comp 5' table. Returns None if the page has none.
 
@@ -51,6 +70,8 @@ def parse_grid(lines, tol, carried=None):
         words = [w for _, w in line]
         if "Subject" in words and "Comp" in words:
             break
+        if words.count("Comp") > 1 and any(joined(l).startswith("Prop ID") for l in lines[start + 1:start + 2]):
+            break  # OCR can miss the word "Subject"
     else:
         if not (carried and any(joined(l).startswith("Ind Value") for l in lines)):
             return None
@@ -65,6 +86,11 @@ def parse_grid(lines, tol, carried=None):
         elif word == "Comp" and i + 1 < len(line):
             names.append("comp_" + re.sub(r"\D", "", line[i + 1][1]))
             xs.append(x)
+
+    if start >= 0 and "subject" not in names:
+        first_id = [x for x, word in lines[start + 1] if word not in ("Prop", "ID")][0]
+        names.insert(0, "subject")
+        xs.insert(0, first_id)
 
     rows, summary_at = [], None  # rows: [label, {column: [words]}]
     for n in range(start + 1, len(lines)):
@@ -143,6 +169,8 @@ def parse_summary(lines):
         words = [w for _, w in l]
         if words[0] in ("Average", "Median") and len(words) - 1 == len(keys):
             summary[words[0].lower()] = dict(zip(keys, map(number, words[1:])))
+        elif words[0] in ("Average", "Median") and len(words) > 1 and words[1].startswith("$"):
+            summary[words[0].lower()] = {"value": number(words[1])}  # no size printed, e.g. for land
         elif words[:2] == ["Weighted", "Mean"]:  # Rockwall's conclusion for sales
             summary["weighted_mean"] = dict(zip(("value", "value_per_sqft"), map(number, words[2:])))
     return summary
@@ -174,6 +202,16 @@ def check_comps(kind, columns):
     return problems
 
 
+def check_median(kind, columns, summary):
+    """The printed median should be the comps' median; if not, a comp was missed or misread."""
+    values = [c.get("ind_value", c.get("indicated_value")) for name, c in columns.items() if name != "subject"]
+    printed = summary.get("median", {}).get("value")
+    if numbers(printed, *values) and values and abs(statistics.median(values) - printed) > 1.01:
+        return [f"{kind}: the median of the {len(values)} comps is {statistics.median(values):g}, "
+                f"the packet prints {printed}"]
+    return []
+
+
 def read_grids(pages):
     """Set each page's type and collect the comp tables: {kind: [columns, summary]}."""
     grids = {"sales": [{}, {}], "equity": [{}, {}]}
@@ -191,6 +229,12 @@ def read_grids(pages):
         previous, carried = carried, None
         if grid:
             columns, summary, layout = grid
+            for name, address in p["addresses"].items():
+                if name in columns:
+                    columns[name].pop("situs_address_items", None)
+                    columns[name].pop("situs_address", None)
+                    if address:
+                        columns[name]["situs_address"] = address
             sale_rows = any(k.startswith(("sale_", "adj_sale")) for c in columns.values() for k in c)
             kind = "sales" if sale_rows else "equity"
             if previous and layout == previous[1] and p["type"] == "other":
@@ -235,6 +279,11 @@ def page_type(text):
         ("LAND EQUITY MAP", "equity_map"),
         ("PROPERTY FIELD REVIEW CARD", "field_card"),
         ("PUBLIC CARD WITH SKETCH", "field_card"),
+        ("BPP CARD", "field_card"),
+        ("SALES FOR MARKET AREA", "sales_list"),
+        ("RatioSQFTClassCondition", "sales_list"),  # its next pages, or only the statistics
+        ("SALES RATIO STATISTICS", "sales_list"),
+        ("COD                  ", "sales_list"),
         ("Land Sales by Region", "land_sales"),
         ("Sales Comparison Grid", "sales_grid"),
         ("Equity Comparison Grid", "equity_grid"),
@@ -302,15 +351,47 @@ def owner_name(card, property_id):
             x, owner = cells[2]
         elif texts[2].isdigit():  # some cards print no address beside the property ID
             x, owner = cells[1]
-        else:
-            continue
-        for below in lines[n + 1:n + 4]:
+        else:  # "SPEARS  DAVID": a double space inside the name
+            end = next((i for i, text in enumerate(texts) if i > 3 and text.isdigit()), None)
+            if not end or any(cells[i + 1][0] - cells[i][0] - len(texts[i]) > 3 for i in range(2, end - 1)):
+                continue
+            x, owner = cells[2][0], " ".join(texts[2:end])
+        for below in lines[n + 1:n + 5]:
             more = next((text for at, text in below if abs(at - x) <= 1), None)
+            if not more and owner.endswith("&"):  # the second name can follow after a gap
+                continue
             if not more or re.match(r"\d|P\.? ?O\.? BOX|C/O|ATTN|%", more):
                 break
             owner += " " + more
         return owner
     return None
+
+
+SALE = re.compile(r"\s*(\d+)\s+(.*?)\s{2,}(?:([\d,.]+)\s+)?(?:([A-Z]\S*)\s+)??(?:([A-Z])\s+)?(\S+)\s+"
+                  r"(\d{4}-\d\d-\d\d)\s+\$([\d,]+)\s+([\d.]+)\s*")
+
+
+def parse_sales_list(texts):
+    """Travis: the market area's sales and their ratio statistics -> (sales, statistics, checks)."""
+    sales, printed, checks = [], {}, []
+    for line in "\n".join(texts).splitlines():
+        m = SALE.fullmatch(line)
+        if m:
+            sales.append({"prop_id": m[1], "situs_address": m[2], "sqft": m[3] and number(m[3]), "class": m[4],
+                          "condition": m[5], "market_area": m[6], "sale_date": m[7], "sale_price": number(m[8]),
+                          "ratio": number(m[9])})
+        elif "$" in line:
+            checks.append(f"sales list: row not read: {' '.join(line.split())}")
+        elif re.fullmatch(r"\s*[\d.,]+(\s+[\d.,]+){4}\s*", line):
+            printed = dict(zip(("cod", "median", "mean", "high", "low"), map(number, line.split())))
+    ratios = [s["ratio"] for s in sales]
+    if ratios and printed:
+        for name, value in (("median", statistics.median(ratios)), ("high", max(ratios)), ("low", min(ratios))):
+            if abs(value - printed[name]) > 0.0011:
+                checks.append(f"sales list: {name} ratio is {value:g}, the packet prints {printed[name]}")
+    elif ratios or any(printed.values()):  # an area without sales prints zeros
+        checks.append("sales list: sales or statistics missing")
+    return sales, printed, checks
 
 
 def parse_fields(doc, pages):
@@ -376,7 +457,8 @@ def parse(reader, ocr=None):
         text = page.extract_text(extraction_mode="layout") or ""
         if not text.strip():
             blank.append(i)
-        pages.append({"page": i, "source": "text", "text": text.rstrip(), "lines": text_lines(text), "tol": TEXT_TOL})
+        pages.append({"page": i, "source": "text", "text": text.rstrip(), "lines": text_lines(text), "tol": TEXT_TOL,
+                      "addresses": exact_addresses(page) if "Situs Address" in text and "Prop ID" in text else {}})
 
     doc = empty_fields()
     use_ocr = bool(blank and ocr)
@@ -409,8 +491,8 @@ def parse(reader, ocr=None):
                     del problems[kind, column]
     doc["ocr_pages"] = [p["page"] for p in pages if p["source"] == "ocr" and p["text"]]
     for p in pages:
-        p.pop("lines")
-        p.pop("tol")
+        for key in ("lines", "tol", "addresses"):
+            p.pop(key)
     checks = [message for _, message in problems.values()]
     if blank and not ocr:
         checks.append(f"pages {blank} have no text and OCR is not available")
@@ -418,6 +500,7 @@ def parse(reader, ocr=None):
     parse_fields(doc, pages)
     for kind, (columns, summary) in grids.items():
         doc[kind + "_comparison"] = as_comparison(columns, summary)
+        checks += check_median(kind, columns, summary)
     facts = {}
     for kind in ("equity", "sales"):
         facts.update(grids[kind][0].get("subject", {}))
@@ -426,6 +509,10 @@ def parse(reader, ocr=None):
     for key, column in (("living_area_sqft", "living_area"), ("land_sqft", "land_sqft")):
         value = facts.get(column)
         subject[key] = subject[key] or (value["value"] if isinstance(value, dict) else value) or None
+    listed = [p["text"] for p in pages if p["type"] == "sales_list"]
+    if listed:
+        doc["sales_list"], doc["sales_ratio_statistics"], problems = parse_sales_list(listed)
+        checks += problems
     doc["checks"] = checks
     doc["pages"] = pages
     return doc

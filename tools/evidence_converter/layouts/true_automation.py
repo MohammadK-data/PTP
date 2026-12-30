@@ -1,4 +1,4 @@
-"""True Automation packets: Bexar.
+"""True Automation packets: Bexar. Its comp grid parser also reads Collin (see comp_grids.py).
 
 A cover letter, the property card, calculation worksheets, two long lists (sales and
 equity properties) and the comp grids, usually two comps to a page. Adds sales_list,
@@ -12,11 +12,17 @@ from shared.text import number, numbers, page_items, snake
 
 COMP_HEADING = re.compile(r"\*?\s*Comp #(\d+)")
 TEXT_ROWS = {"prop_id", "geo_id", "situs_address", "neighborhood", "mapsco", "sale_date",
-             "financing_code", "sale_type_conf_level", "class"}
+             "financing_code", "sale_type_conf_level", "class", "sale_id", "state_code", "map_id",
+             "sale_adj_reason", "school", "zoning", "sale_type", "sale_ratio_code", "topography", "utilities"}
 ADJUSTED_ROWS = {"land_value_adj": ("land_value", "land_value"), "class_adj": ("sub_class", "class"),
-                 "pct_good_adjustment": ("pct_good", "pct_good")}  # row -> (value key, adjustment key)
+                 "pct_good_adjustment": ("pct_good", "pct_good"),
+                 "neighborhood_adj": ("neighborhood", "neighborhood"),
+                 "secondary_pid_imp_adj": ("secondary_pid_imp", "secondary_pid_imp"),
+                 }  # row -> (value key, adjustment key)
 RENAMES = {"situs": "situs_address", "indicated_value": "ind_value", "indicated_value_sqft": "ind_value_sqft"}
 MEDIAN_ROWS = ("median_value_sqft", "median_equity_value_sqft")
+WRAPPED_ONTO = ("neighborhood", "mapsco", "sale_date", "market_value", "school")
+SUMMARY_ROW = re.compile(r"(median|average|weighted)_.+")  # about the whole grid, not one property
 
 
 def page_type(text):
@@ -60,7 +66,7 @@ def parse_grid(items):
             edges.append(x)
             columns[name] = {"starred": True} if text.startswith("*") else {}
 
-    summary, segments = {}, False
+    summary, segments, previous, since_situs = {}, False, None, 99
     for cells in rows[start + 1:]:
         label, values = [], {}
         for x, text in cells:
@@ -78,18 +84,23 @@ def parse_grid(items):
             segments = True
         elif label:
             segments = False
-        if key in MEDIAN_ROWS:
+        if key in MEDIAN_ROWS or SUMMARY_ROW.fullmatch(key):
             found = [number(t) for parts in values.values() for _, t in parts]
             if found:
-                summary["median_value_per_sqft"] = found[0]
+                summary["median_value_per_sqft" if key in MEDIAN_ROWS else key] = found[0]
             continue
+        since_situs = 0 if key == "situs_address" else since_situs + 1
+        wrapped_from = "situs_address" if since_situs <= 3 else previous  # the field a long text runs on from
+        previous = key or previous
         for column, parts in values.items():
             target, edge = columns[names[column]], edges[column]
             if segments:
                 name = next((t for x, t in parts if x < edge + 15), None)
                 if name is None:
                     continue
-                row = {"name": name, "area": None, "adj": None}
+                together = re.fullmatch(r"([A-Z][A-Z0-9 /&-]*) (\d[\d,]*\.?\d*|None)", name)  # "MA 2708": name and area in one text
+                area = number(together[2]) if together and together[2] != "None" else None
+                row = {"name": together[1] if together else name, "area": area, "adj": None}
                 for x, t in (p for p in parts if p[0] >= edge + 15):
                     # adjustments are flush right in the column, areas sit after the name
                     row["adj" if x + 4.6 * len(t) >= edge + 125 else "area"] = None if t == "None" else number(t)
@@ -108,12 +119,19 @@ def parse_grid(items):
                         target.setdefault("adjustments", {})[adjustment_key] = number(t)
             elif key:
                 texts = [" ".join(t.split()) for _, t in parts]
-                if key in ("neighborhood", "mapsco") and len(texts) > 1:  # the address wrapped onto this row
-                    address = target.get("situs_address", "")
-                    target["situs_address"] = " ".join([address, *texts[:-1]]).strip()
-                    texts = texts[-1:]
+                if key in WRAPPED_ONTO and wrapped_from:  # the text above may run on into this row
+                    own = [t for t in texts[-1:] if not re.search(r"\bTX\b", t)
+                           and (key != "sale_date" or re.fullmatch(r"[\d/]+/[\d/]+", t))]
+                    more = texts[:len(texts) - len(own)]
+                    if more:
+                        target[wrapped_from] = " ".join([str(target.get(wrapped_from, "")), *more]).strip()
+                    texts = own
+                    if not texts:
+                        continue
                 text = " ".join(texts)
                 target[key] = text if key in TEXT_ROWS else number(text)
+            elif wrapped_from in ("situs_address", "sale_adj_reason"):
+                target[wrapped_from] = " ".join([str(target.get(wrapped_from, "")), *(t for _, t in parts)]).strip()
     for column in columns.values():
         if isinstance(column.get("situs_address"), str):
             column["situs_address"] = " ".join(column["situs_address"].split())

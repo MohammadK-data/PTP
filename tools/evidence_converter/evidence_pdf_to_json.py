@@ -34,7 +34,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
-from layouts import market_analysis, quick_ref, true_automation, true_prodigy
+from layouts import comp_grids, market_analysis, quick_ref, true_automation, true_prodigy
 from shared import ocr
 from shared.progress import Progress
 
@@ -45,12 +45,16 @@ COUNTIES = {
     "Denton": (true_prodigy, ("denton central appraisal district", "dentoncad")),
     "Montgomery": (true_prodigy, ("montgomery central appraisal district", "montgomery county appraisal", "mcad-tx.org")),
     "Rockwall": (true_prodigy, ("rockwall central appraisal", "rockwallcad")),
+    "Travis": (true_prodigy, ("travis central appraisal", "traviscad.org")),
     "Fort Bend": (quick_ref, ("fort bend central", "ft bend", "ftbend")),
     "Williamson": (quick_ref, ("williamson central appraisal", "williamson - tx")),
     "Hays": (quick_ref, ("hays central appraisal", "hays - tx")),
     "Bexar": (true_automation, ("bexar central appraisal district",)),
+    "Collin": (comp_grids, ("collin central appraisal district", "collincad.org")),
     "El Paso": (market_analysis, ("el paso central appraisal district",)),
 }
+
+NOT_EVIDENCE = "not_cad"  # a folder with this in its name, inside a zip, holds our own packets: skipped
 
 
 def find_county(path, reader):
@@ -125,7 +129,7 @@ def find_inputs(source):
     elif source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source) as z:
             for member in z.namelist():
-                if member.lower().endswith(".pdf"):
+                if member.lower().endswith(".pdf") and NOT_EVIDENCE not in member:
                     yield Path(member).stem, str(source), member
     else:
         yield source.stem, str(source), None
